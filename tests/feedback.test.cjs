@@ -1,0 +1,34 @@
+"use strict";
+const fs = require("node:fs"), path=require("node:path"), vm=require("node:vm"), assert=require("node:assert/strict");
+const f=fs.readFileSync(path.join(__dirname,"..","src","feedback.js"),"utf8");
+const U=c=>"spotify:track:"+c.repeat(22), AK="spotify:artist:"+"A".repeat(22);
+let clock=0, pos=0, playing=true, id="A";
+const handlers=new Map(), storage=new Map();
+const store={namespace:"private-profile", getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,JSON.parse(JSON.stringify(v))),clearItem:k=>storage.delete(k)};
+const player={addEventListener:(n,f)=>handlers.set(n,f),removeEventListener:n=>handlers.delete(n),
+ get data(){return {item:{uri:U(id),name:"Example",metadata:{title:"Example",artist_name:"Fake",artist_uri:AK}}};},
+ getDuration:()=>100000,getProgress:()=>pos,isPlaying:()=>playing};
+const e=vm.createContext({MW:{},Spicetify:{Platform:{LocalStorageAPI:store},Player:player},performance:{now:()=>clock}});
+vm.runInContext(f,e);const m=e.MW.feedback;
+const fire=n=>handlers.get(n)?.();
+const hear=n=>{for(let i=0;i<n;i++){clock+=1000;if(playing)pos+=1000;fire("onprogress");}};
+const newTrack=c=>{id=c;pos=0;playing=true;fire("songchange");};
+assert.equal(handlers.size,0);assert.equal(m.get().recent.length,0);m.start();m.start();assert.equal(handlers.size,3);
+hear(8);newTrack("B");assert.equal(m.get().tracks[U("A")].skips,1);
+hear(80);newTrack("C");assert.equal(m.get().tracks[U("B")].plays,1);
+hear(8);playing=false;fire("onplaypause");hear(4);newTrack("D");assert.equal(m.get().tracks[U("C")].skips,0);
+hear(3);pos=98000;fire("onprogress");newTrack("E");assert.equal(m.get().tracks[U("D")].skips,0);
+assert.equal(m.get().tracks[U("D")].plays,0);
+hear(9);m.stop();assert.equal(handlers.size,0);assert.equal(m.get().tracks[U("E")].skips,0);
+const track={uri:U("A"),artistUri:AK};
+m.vote(track,"like");let r=m.get().tracks[U("A")];assert.equal(r.score,3);m.vote(track,"like");assert.equal(r.score,3);
+m.vote(track,"dislike");assert.equal(r.score,-5);m.vote(track,"ban");assert.equal(r.banned,true);
+m.vote(track,"like");assert.equal(r.banned,false);assert.equal(r.liked,true);
+assert.ok(!Object.values(m.get().artists).some(r=>!Number.isFinite(r.score)));
+const copy=vm.createContext({MW:{},Spicetify:{Platform:{LocalStorageAPI:store}}});
+vm.runInContext(f,copy);assert.equal(copy.MW.feedback.get().tracks[U("A")].liked,true);
+copy.MW.feedback.reset();assert.equal(storage.size,0);
+const fail=vm.createContext({MW:{},Spicetify:{Platform:{LocalStorageAPI:{getItem(){throw Error("disabled")},setItem(){throw Error("blocked")},clearItem(){throw Error("denied")}}}}});
+vm.runInContext(f,fail);fail.MW.feedback.vote(track,"like");assert.equal(fail.MW.feedback.get().tracks[U("A")].liked,true);
+assert.equal(Object.keys(fail.MW.feedback.reset().tracks).length,0);
+console.log("PASS feedback: cold state, idempotent start and votes, early skip, >=80%, pause/seek, detach, scoped persistence, reset, disabled storage.");

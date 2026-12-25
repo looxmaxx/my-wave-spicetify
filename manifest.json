@@ -1,0 +1,13 @@
+{
+  "name": "My Wave",
+  "description": "Adaptive personal radio: discover new artists, learn from your listening, and refresh your Spotify queue with weighted recommendations.",
+  "preview": "preview.png",
+  "main": "my-wave.js",
+  "readme": "README.md",
+  "tags": [
+    "recommendations",
+    "music",
+    "discovery",
+    "queue"
+  ]
+}
