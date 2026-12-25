@@ -9,15 +9,18 @@ MW.app = (() => {
   } catch (_) {}
   let active = false, loading = false, generation = 0, message = "", error = "";
   let upcoming = [], pending = new Map(), lastCurrent = "";
-  let busy = null, lastFill = 0, autoTimer = null;
+  let busy = null, lastFill = 0, autoTimer = null, startRequested = false, startRequestId = 0, queuePhase = false, feedbackUnavailable = false;
   const settings = () => ({discovery});
   const shownPending = () => Array.from(pending.values()).filter(x=>discovery<.999 || x.strictGeneration===generation).map(x=>x.track);
   function current() { try { return MW.queue.current(); } catch (_) { return null; } }
+  function safeFeedbackStop() { try { MW.feedback.stop(); } catch (_) {} }
   function status() {
     const cur = current();
     let profileCount = 0, repeatOne = false; try { repeatOne = Spicetify.Player.getRepeat?.() === 2; } catch (_) {}
     try { profileCount = Object.keys(MW.feedback.get().tracks || {}).length; } catch (_) {}
-    try { MW.ui.update({active, loading, message, error, discovery, current:cur, upcoming:upcoming.slice(0,10), profileCount, repeatOne}); } catch (e) { console.warn("[MyWave UI] Update failed"); }
+    const progress = loading && discovery>=.999 && !queuePhase ? MW.sources.strictStatus : null;
+    const visibleMessage = startRequested ? "Start requested. Waiting for the current library check. " + (progress || "") : (progress || message);
+    try { MW.ui.update({active, loading, message:visibleMessage, error, discovery, current:cur, upcoming:upcoming.slice(0,10), profileCount, repeatOne, startRequested}); } catch (e) { console.warn("[MyWave UI] Update failed"); }
   }
   function notify(text) { try { Spicetify.showNotification(text); } catch (_) {} }
   function getExcluded() {
@@ -42,7 +45,7 @@ MW.app = (() => {
   async function fill(mode) {
     if (busy) return busy;
     const token = generation, cfg = settings();
-    lastFill=Date.now(); loading = true; error = ""; message = "Finding tracks for your taste…"; status();
+    lastFill=Date.now(); loading = true; queuePhase=false; error = ""; message = cfg.discovery>=.999?"Checking your saved songs and playlists…":"Finding tracks for your taste…"; status();
     const work = (async () => {
       try {
         const profile = MW.feedback.get();
@@ -65,6 +68,7 @@ MW.app = (() => {
         const needed = mode==="start" ? 5 : Math.max(0, 5-pending.size);
         const add = ranked.slice(0,needed);
         if(!add.length) { message = "Your Wave already has enough upcoming tracks."; return true; }
+        queuePhase=true; message="Adding recommendations to the Spotify queue…"; status();
         const n = await (mode==="start" ? MW.queue.start(add) : MW.queue.enqueue(add));
         if(token!==generation) return false;
         const accepted = MW.queue.lastAdded && Array.isArray(MW.queue.lastAdded) ? new Set(MW.queue.lastAdded) : null;
@@ -73,22 +77,22 @@ MW.app = (() => {
         if(cur) pending.delete(cur.uri);
         upcoming = [...shownPending(), ...ranked.filter(x=>!pending.has(x.uri)&&x.uri!==cur?.uri)];
         lastFill=Date.now();
-        if (!n && mode==="start") {
-          active=false; message="Spotify did not accept new tracks. Check your connection and try again."; return false;
+        if (!n && mode==="start" && !["full","resumed"].includes(MW.queue.lastStatus)) {
+          active=false; message=MW.queue.lastStatus==="quarantined"?"Waiting for Spotify to confirm the previous queue request. Try again later.":"No unqueued recommendations accepted by Spotify. Try Refresh."; return false;
         }
-        message = n ? "Wave added "+n+" tracks." : "Wave is learning your preferences.";
+        message = n ? "Wave added "+n+" tracks." : "Your existing Wave queue is ready."; if(feedbackUnavailable) message+=" Taste tracking is currently unavailable.";
         return true;
       } catch (e) {
         if(token!==generation) return false;
-        error = "Could not load recommendations. Check your connection and try again.";
+        error = queuePhase ? "Spotify could not confirm the queue operation. Check the native Queue, then try Refresh." : "Could not load recommendations. Check your connection and try again.";
         message = "";
         if(mode==="start") active=false;
         console.warn("[MyWave] Recommendation request failed");
         return false;
       } finally {
         if(token===generation) {
-          if(!active) MW.feedback.stop();
-          loading=false; status();
+          if(!active) safeFeedbackStop();
+          loading=false; queuePhase=false; status();
         }
       }
     })();
@@ -101,16 +105,27 @@ MW.app = (() => {
     if(pending.size<=2 && Date.now()-lastFill>=(discovery>=.999?90000:20000)) void fill("refill");
   }
   async function start() {
-    if(active || loading) return; if(busy){ message="Finishing the previous request. Try again in a few seconds.";status();return; }
-    generation++; active=true; message=""; error="";
-    MW.feedback.start();
+    if(active || startRequested) return;
+    if(busy) {
+      startRequested=true;
+      const id=++startRequestId;
+      status();
+      await Promise.resolve(busy).catch(()=>{});
+      if(!startRequested || id!==startRequestId || active) return;
+      startRequested=false;
+      return start();
+    }
+    generation++; active=true; message="Starting My Wave…"; error="";
+    feedbackUnavailable=false;
+    try { MW.feedback.start(); } catch (_) { feedbackUnavailable=true; }
+    status();
     const ok = await fill("start");
-    if(!ok && !active) MW.feedback.stop();
+    if(!ok && !active) safeFeedbackStop();
     if(ok) notify("My Wave started");
   }
   function stop() {
-    generation++; active=false; loading=false;
-    MW.feedback.stop(); error="";
+    generation++; startRequested=false; startRequestId++; active=false; loading=false; queuePhase=false;
+    safeFeedbackStop(); error="";
     message="Wave stopped. Tracks already added remain in your Spotify queue.";
     status();
   }
@@ -145,7 +160,7 @@ MW.app = (() => {
         : "Discovery preference updated.";
       status();
       Promise.resolve(previous).catch(()=>{}).then(()=>{
-        if(token===generation && !busy) void fill(active?"refill":"preview");
+        if(token===generation && !busy && active) void fill("refill");
       });
       return;
     }
@@ -160,7 +175,7 @@ MW.app = (() => {
     MW.ui.mount();
     status();
     Spicetify.Player.addEventListener("songchange", auto);
-    autoTimer=setInterval(auto,15000);
+    autoTimer=setInterval(auto,1000);
   }
   function destroy() {
     stop(); clearInterval(autoTimer);

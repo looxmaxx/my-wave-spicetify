@@ -2,7 +2,7 @@
 MW.ui = (() => {
   "use strict";
   const svg = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2 12h2l2-6 3 13 3-16 3 16 3-12 2 5h2"/></g></svg>';
-  const initial = () => ({active:false,loading:false,repeatOne:false,error:"",message:"",discovery:.3,current:null,upcoming:[],profileCount:0});
+  const initial = () => ({active:false,loading:false,startRequested:false,repeatOne:false,error:"",message:"",discovery:.3,current:null,upcoming:[],profileCount:0});
   let state=initial(),top,menu,floating,mounted=false,host,dialog,view,lastQueue="",lastLive=null;
   const el=(tag,cls,label)=>{
     const n=document.createElement(tag);
@@ -130,7 +130,7 @@ MW.ui = (() => {
     caps.append(el("i","dot"),el("span",null,"Personal radio"));tagline.append(tag,close);head.append(caps,tagline);
     mast.append(art(),head,el("h2",null,"My Wave"),el("p",null,"Rediscover your favorites and find something new."));
     const body=el("div","body");desk.append(mast,body);
-    const actionWrap=el("div","action-wrap"),actions=el("div","controls"),play=btn("Start My Wave","play",()=>invoke(state.active?"stop":"start")),next=btn("Next track",null,()=>invoke("next")),refresh=btn("Refresh picks",null,()=>invoke("refresh"));
+    const actionWrap=el("div","action-wrap"),actions=el("div","controls"),play=btn("Start Wave","play",()=>invoke(state.active?"stop":"start")),next=btn("Next track",null,()=>invoke("next")),refresh=btn("Refresh picks",null,()=>invoke("refresh"));
     actions.append(play,next,refresh);
     const hint=el("p","action-hint","My Wave adds recommendations without removing existing queued tracks.");
     const status=el("div","statusbox");status.setAttribute("role","status");status.setAttribute("aria-live","polite");
@@ -181,10 +181,14 @@ MW.ui = (() => {
     const v=view,t=state.current,active=!!state.active,loading=!!state.loading;
     v.repeatWarning.hidden=!state.repeatOne;
     v.desk.dataset.live=active?"1":"0";set(v.tag,loading?"Finding picks…":active?"On air":"Off");
-    set(v.play,active?"Stop My Wave":"Start My Wave");v.play.disabled=loading&&!active;v.next.disabled=loading||!active;v.refresh.disabled=loading;
-    set(v.hint,active?"Stopping My Wave prevents new recommendations, but keeps tracks already queued.":"My Wave adds recommendations without removing existing queued tracks.");
+    set(v.play,active?"Stop Wave":loading?"Start when ready":"Start Wave");
+    // Start intent is accepted by the controller even while an inactive preview is running.
+    // Stop remains available during active requests to allow cancellation.
+    v.play.disabled=false;v.next.disabled=loading||!active;v.refresh.disabled=loading;
+    v.play.setAttribute("aria-label",active?"Stop Wave":loading?"Start Wave when recommendations are ready":"Start Wave");
+    set(v.hint,active?"Stopping My Wave prevents new recommendations, but keeps tracks already queued.":loading?(state.startRequested?"Start requested. My Wave will start when the current check finishes.":"Preview is loading. Select Start when ready to begin as soon as it finishes."):"My Wave adds recommendations without removing existing queued tracks.");
     const err=short(typeof state.error==="string"?state.error:state.error?.message,280);
-    v.status.dataset.error=err?"1":"0";set(v.status,err||short(state.message,280)||(loading?"Finding music for you…":""));
+    v.status.dataset.error=err?"1":"0";set(v.status,err||short(state.message,280)||(loading?(active?"Finding music for you…":"Preparing your recommendations…"):""));
     set(v.title,short(t?.name)||"No track playing");set(v.artist,short(t?.artist));set(v.album,short(t?.album));v.album.hidden=!t?.album;paintCover(v.nowArt,t?.image);
     set(v.reason,short(t?.reason));v.reason.hidden=!t?.reason;
     [v.up,v.down,v.ban].forEach(b=>{b.disabled=!t?.uri||!active||loading;});
@@ -230,4 +234,5 @@ MW.ui = (() => {
   }
   return {mount,show,update,destroy};
 })();
+
 

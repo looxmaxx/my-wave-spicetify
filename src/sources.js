@@ -168,6 +168,7 @@ MW.sources = (() => {
     const uriSet=new Set(), keySet=new Set(), playlists=new Set();
     let requests=0, rows=0, folderRows=0;
     let failure="";
+    const progress=s=>{if(gen===generation && rev===strictRevision)strictStatus=s;};
     const deadline=Date.now()+60000;
     const check=()=>{
       if(failure)throw new Error(failure);
@@ -181,15 +182,17 @@ MW.sources = (() => {
       let timer;
       try{
         const value=await Promise.race([Promise.resolve().then(fn),
-          new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("timeout")),3500);})]);
+          new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("timeout")),6000);})]);
         if(value?.error || value?.errors?.length || !value)throw new Error("invalid");
         return value;
-      }catch{
+      }catch(e){
+        if(Number(e?.status ?? e?.response?.status ?? e?.code)===429 && gen===generation)
+          strictRetry=Math.max(strictRetry,Date.now()+5*MINUTE);
         throw new Error("Could not completely read "+label+" from Spotify. Strict discovery is paused.");
       }finally{clearTimeout(timer);}
     };
     const pageKey=page=>page.map(x=>txt(x?.uid,x?.rowId,unpack(x).uri,x?.uri,x?.type)).join("|");
-    async function pages(fetch,label,visit,{limit=PAGE,wholeRoot=false}={}){
+    async function pages(fetch,label,visit,{limit=PAGE,wholeRoot=false,evidence={}}={}){
       let offset=0, expected=null;
       const seen=new Set();
       while(true){
@@ -198,8 +201,9 @@ MW.sources = (() => {
         const page=c.items, total=totalOf(c);
         if(total!==null){
           if(expected!==null && expected!==total)throw new Error("The "+label+" changed during the scan. Please try again.");
-          expected=total;
+          expected=total;evidence.total=total;
         }
+        evidence.rows=offset+page.length;
         if(page.length){
           const key=pageKey(page);
           if(seen.has(key))throw new Error("Spotify repeated a "+label+" page. Strict discovery is paused.");
@@ -255,32 +259,58 @@ MW.sources = (() => {
     };
     if(typeof P.RootlistAPI?.getContents!=="function")
       throw new Error("Spotify does not expose the complete local playlist tree. Strict discovery is paused.");
+    // Independent documented Web API fallback for a native response with missing
+    // identities or unavailable data. Never accept a smaller/partial replacement.
+    async function verifyRows(native,documented,label) {
+      let nativeIssue=null;
+      const observed={};
+      if(native){
+        try { await pages(native,label,indexRow,{evidence:observed});return; }
+        catch(e){nativeIssue=e;}
+      }
+      if(!documented || Date.now()<strictRetry)throw nativeIssue || new Error("Spotify does not expose "+label+". Strict discovery is paused.");
+      const alternative={};
+      try {
+        await pages(documented,label,indexRow,{limit:REST_PAGE,evidence:alternative});
+        if(alternative.total===undefined || alternative.total!==alternative.rows)
+          throw new Error("The documented response does not establish a complete total.");
+        if(observed.total!==undefined && alternative.total!==observed.total)
+          throw new Error("The native and documented playlist totals do not match.");
+        if((alternative.rows||0)<(observed.rows||0))
+          throw new Error("The documented response was smaller than the native response.");
+      } catch(e){
+        throw new Error("Could not verify every item in "+label+" using Spotify. Strict discovery is paused.");
+      }
+    }
+    progress("Checking your complete playlist tree…");
     // Use the tree operation first because the Web API can omit Spotify-owned or
     // unavailable playlists that the desktop client still lists.
     const root=await pages((offset,limit)=>P.RootlistAPI.getContents({offset,limit}),"playlist tree",collectRoot,{wholeRoot:true});
     if(Number.isInteger(root?.totalItemCount) && root.totalItemCount>folderRows)
       throw new Error("Spotify returned an incomplete playlist tree. Strict discovery is paused.");
-    if(typeof P.LibraryAPI?.getTracks==="function")
-      await pages((offset,limit)=>P.LibraryAPI.getTracks({offset,limit}),"Liked Songs",indexRow);
-    else if(rest)
-      await pages((offset,limit)=>rest("/me/tracks?offset="+offset+"&limit="+limit),"Liked Songs",indexRow,{limit:REST_PAGE});
-    else throw new Error("Spotify does not expose Liked Songs. Strict discovery is paused.");
-    const lists=[...playlists];let i=0;
+    progress("Checking all Liked Songs…");
+    await verifyRows(
+      typeof P.LibraryAPI?.getTracks==="function" ? (offset,limit)=>P.LibraryAPI.getTracks({offset,limit}) : null,
+      rest ? (offset,limit)=>rest("/me/tracks?offset="+offset+"&limit="+limit) : null,
+      "Liked Songs");
+    const lists=[...playlists];let i=0,finished=0;
+    progress("Checking playlists: 0/"+lists.length+"…");
     const worker=async()=>{
       while(i<lists.length && !failure){
         const uri=lists[i++];
         try{
-          if(typeof P.PlaylistAPI?.getContents==="function")
-            await pages((offset,limit)=>P.PlaylistAPI.getContents(uri,{offset,limit}),"playlist",indexRow);
-          else if(rest)
-            await pages((offset,limit)=>rest("/playlists/"+uri.split(":")[2]+"/items?offset="+offset+"&limit="+limit),"playlist",indexRow,{limit:REST_PAGE});
-          else throw new Error("Spotify does not expose playlist contents. Strict discovery is paused.");
+          await verifyRows(
+            typeof P.PlaylistAPI?.getContents==="function" ? (offset,limit)=>P.PlaylistAPI.getContents(uri,{offset,limit}) : null,
+            rest ? (offset,limit)=>rest("/playlists/"+uri.split(":")[2]+"/items?offset="+offset+"&limit="+limit) : null,
+            "playlist "+(i)+" of "+lists.length);
+          finished++;
+          if(!failure)progress("Checking playlists: "+finished+"/"+lists.length+"…");
         }catch(e){failure=String(e?.message || "A playlist could not be read completely.");}
       }
     };
     await Promise.all(Array.from({length:Math.min(3,lists.length)},()=>worker()));
     check();
-    return {uris:uriSet,keys:keySet,until:Date.now()+STRICT_MS};
+    return {uris:uriSet,keys:keySet,playlists:lists,until:Date.now()+STRICT_MS};
   }
   async function ensureStrict(S,gen) {
     if(strictCache && Date.now()<strictCache.until){strictStatus=null;return strictCache;}
@@ -290,11 +320,11 @@ MW.sources = (() => {
     strictStatus="Checking all saved songs and playlists…";
     const task=strictIndex(S,gen,rev).then(result=>{
       if(gen!==generation || rev!==strictRevision || scopeOf(S)!==scope)return null;
-      strictCache=result;strictStatus=null;return result;
+      strictCache=result;strictStatus=null;strictRetry=0;return result;
     }).catch(e=>{
       if(gen===generation && rev===strictRevision){
         strictCache=null;strictStatus=String(e?.message || "The library could not be verified. Strict discovery is paused.");
-        strictRetry=Date.now()+15000;
+        strictRetry=Math.max(strictRetry,Date.now()+15000);
       }
       return null;
     }).finally(()=>{if(strictJob===task)strictJob=null;});
@@ -402,10 +432,11 @@ MW.sources = (() => {
     const offset=seeds.length ? round%seeds.length : 0;
     const picked=seeds.length ? [seeds[offset],seeds[(offset+Math.max(1,Math.floor(seeds.length/2)))%seeds.length]] : [];
     const clean=s=>String(s).replace(/["\\:\x00-\x1F]/g," ").trim().slice(0,90);
+    let searchSucceeded=false;
     const search=(field,value,source,page=0)=>{
       const s=clean(value);if(!s)return Promise.resolve();
       return get("/search?type=track&limit=10&q="+encodeURIComponent(field+':"'+s+'"')+(page?"&offset="+(page*10):""),20*MINUTE)
-        .then(r=>consume(r?.tracks,"items",source,10));
+        .then(r=>{if(Array.isArray(r?.tracks?.items))searchSucceeded=true;consume(r?.tracks,"items",source,10);});
     };
     const page=Math.floor(round/Math.max(1,seeds.length))%4;
     const tasks=[...new Set(picked.map(s=>s.label).filter(Boolean))].map(s=>search("artist",s,"artist",page));
@@ -421,6 +452,23 @@ MW.sources = (() => {
           tasks.push(readPlaylist(item.uri,40).then(r=>consume(r,"items","playlist-discovery",40)));
         }
       }
+    }
+    // Use the installed native Spotify playlist recommendations operation.
+    // The method returns metadata from the same recommendation provider shown
+    // at the bottom of Spotify playlists. No private requests are constructed.
+    const recs=S.Platform?.PlaylistAPI?.getRecommendedTracks;
+    const recommendedFrom=uri=>{
+      if(typeof recs!=="function" || !playlistURI(uri))return Promise.resolve();
+      const skip=[...new Set([...map.keys(),...discoveries.keys()])].slice(-60)
+        .filter(x=>TRACK.test(x)).map(x=>x.split(":")[2]);
+      return cached("native-recs:"+uri+":"+round,5*MINUTE,
+        ()=>recs.call(S.Platform.PlaylistAPI,uri,skip,20))
+        .then(r=>consume(r,"items","discovery",20));
+    };
+    const recSeeds=[...new Set([playlistURI(l.context),...arr(membership?.playlists)].filter(Boolean))];
+    if(explore>0 && recSeeds.length && typeof recs==="function"){
+      // Rotate through user's verified playlists, not only the first liked tracks.
+      tasks.push(recommendedFrom(recSeeds[round%recSeeds.length]));
     }
     // GraphQL — только встроенные определения из работающего клиента.
     const graph=S.GraphQL, op=graph?.Definitions?.queryArtistOverview ?? graph?.QueryDefinitions?.queryArtistOverview;
@@ -453,6 +501,27 @@ MW.sources = (() => {
       })());
     }
     await Promise.all(tasks);
+    const novel=t=>!t.liked && !excluded.has(t.uri) && !excludedKeys.has(fingerprint(t));
+    if(strictMode && ![...map.values(),...Array.from(discoveries.values()).filter(r=>Date.now()-r.time<=20*MINUTE).map(r=>r.track)].some(novel)){
+      // Do not stop at the first page of a familiar artist: the top ten hits
+      // may all be in the user's playlists. At most two more bounded rounds.
+      for(let retry=1;retry<=2;retry++){
+        if(gen!==generation || strictRev!==strictRevision || requestCount>=budget)break;
+        const more=[];
+        if(recSeeds.length>retry && typeof recs==="function")
+          more.push(recommendedFrom(recSeeds[(round+retry)%recSeeds.length]));
+        if(searchSucceeded && seeds.length){
+          const nextSeeds=[seeds[(offset+retry*2)%seeds.length],seeds[(offset+retry*2+1)%seeds.length]];
+          for(const x of [...new Set(nextSeeds.map(y=>y.label).filter(Boolean))])
+            more.push(search("artist",x,"artist",(page+retry)%4));
+          if(genres.length && retry===1)
+            more.push(search("genre",genres[(round+retry)%genres.length],"discovery",1));
+        }
+        if(!more.length)break;
+        await Promise.all(more);
+        if([...map.values()].some(novel))break;
+      }
+    }
     // Храним каталог последних нескольких раундов, а не только одну выдачу.
     // Не переносим кэш между сессиями другого аккаунта.
     if(gen!==generation || scopeOf(S)!==scope || (strictMode && strictRev!==strictRevision))return [];

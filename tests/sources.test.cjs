@@ -160,3 +160,34 @@ test("strict mode paginates an explicitly paginated rootlist tree",async()=>{
  }},LibraryAPI:{getTracks:async()=>({items:[],totalLength:0})},PlaylistAPI:{getContents:async()=>({items:[],totalLength:0})}}});
  await mod.collect({}, {discovery:1});assert.equal(mod.strictStatus,null);assert.deepEqual(everyPage,[0,2,4]);
 });
+
+test("strict native unresolved row can be verified through matching complete documented metadata",async()=>{
+ const pu=uri(1,"playlist"),saved=track(5,"Saved via fallback");
+ const S={Platform:{RootlistAPI:{getContents:async()=>({items:[{type:"playlist",uri:pu}]})},
+ LibraryAPI:{getTracks:async()=>({items:[],totalLength:0})},
+ PlaylistAPI:{getContents:async()=>({items:[null],totalLength:1}),getRecommendedTracks:async()=>[saved,track(6,"New from Spotify")] }},
+ CosmosAsync:{get:async url=>url.includes("/playlists/")?{items:[{item:saved}],total:1,next:null}:{items:[]}}};
+ const mod=init(S);const r=await mod.collect({}, {discovery:1});
+ assert.equal(mod.strictStatus,null);assert.deepEqual(Array.from(r,t=>t.uri),[uri(6)]);
+ S.CosmosAsync.get=async url=>url.includes("/playlists/")?{items:[],total:0,next:null}:{items:[]};
+ const bad=init(S);assert.equal((await bad.collect({}, {discovery:1})).length,0);assert.ok(bad.strictStatus);
+});
+test("strict candidate discovery works via native recommendations even without Web API",async()=>{
+ let count=0;const p=uri(1,"playlist");
+ const S={Platform:{RootlistAPI:{getContents:async()=>({items:[{type:"playlist",uri:p}]})},
+ LibraryAPI:{getTracks:async()=>({items:[],totalLength:0})},
+ PlaylistAPI:{getContents:async()=>({items:[track(1)],totalLength:1}),getRecommendedTracks:async(u,skip,limit)=>{
+ assert.equal(u,p);assert.ok(limit<=20);count++;return [track(1),track(2,"NEW RECOMMENDATION")];
+ }}}};
+ const n=init(S);const r=await n.collect({}, {discovery:1});
+ assert.equal(count,1);assert.equal(n.strictStatus,null);assert.deepEqual(Array.from(r,t=>t.uri),[uri(2)]);
+});
+test("strict discovery retries deeper artist catalog pages when first hits are all known",async()=>{
+ const S={Platform:{RootlistAPI:{getContents:async()=>({items:[]})},
+ LibraryAPI:{getTracks:async()=>({items:[track(1,"Seed")],totalLength:1})}},
+ CosmosAsync:{get:async url=>{
+ if(url.includes("/search?"))return {tracks:{items:[url.includes("offset=")?track(2,"Deeper track"):track(1,"Seed")]}};
+ return {items:[]};}}};
+ const n=init(S);const r=await n.collect({}, {discovery:1});
+ assert.equal(n.strictStatus,null);assert.deepEqual(Array.from(r,t=>t.uri),[uri(2)]);
+});

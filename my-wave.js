@@ -172,6 +172,7 @@ MW.sources = (() => {
     const uriSet=new Set(), keySet=new Set(), playlists=new Set();
     let requests=0, rows=0, folderRows=0;
     let failure="";
+    const progress=s=>{if(gen===generation && rev===strictRevision)strictStatus=s;};
     const deadline=Date.now()+60000;
     const check=()=>{
       if(failure)throw new Error(failure);
@@ -185,15 +186,17 @@ MW.sources = (() => {
       let timer;
       try{
         const value=await Promise.race([Promise.resolve().then(fn),
-          new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("timeout")),3500);})]);
+          new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("timeout")),6000);})]);
         if(value?.error || value?.errors?.length || !value)throw new Error("invalid");
         return value;
-      }catch{
+      }catch(e){
+        if(Number(e?.status ?? e?.response?.status ?? e?.code)===429 && gen===generation)
+          strictRetry=Math.max(strictRetry,Date.now()+5*MINUTE);
         throw new Error("Could not completely read "+label+" from Spotify. Strict discovery is paused.");
       }finally{clearTimeout(timer);}
     };
     const pageKey=page=>page.map(x=>txt(x?.uid,x?.rowId,unpack(x).uri,x?.uri,x?.type)).join("|");
-    async function pages(fetch,label,visit,{limit=PAGE,wholeRoot=false}={}){
+    async function pages(fetch,label,visit,{limit=PAGE,wholeRoot=false,evidence={}}={}){
       let offset=0, expected=null;
       const seen=new Set();
       while(true){
@@ -202,8 +205,9 @@ MW.sources = (() => {
         const page=c.items, total=totalOf(c);
         if(total!==null){
           if(expected!==null && expected!==total)throw new Error("The "+label+" changed during the scan. Please try again.");
-          expected=total;
+          expected=total;evidence.total=total;
         }
+        evidence.rows=offset+page.length;
         if(page.length){
           const key=pageKey(page);
           if(seen.has(key))throw new Error("Spotify repeated a "+label+" page. Strict discovery is paused.");
@@ -259,32 +263,58 @@ MW.sources = (() => {
     };
     if(typeof P.RootlistAPI?.getContents!=="function")
       throw new Error("Spotify does not expose the complete local playlist tree. Strict discovery is paused.");
+    // Independent documented Web API fallback for a native response with missing
+    // identities or unavailable data. Never accept a smaller/partial replacement.
+    async function verifyRows(native,documented,label) {
+      let nativeIssue=null;
+      const observed={};
+      if(native){
+        try { await pages(native,label,indexRow,{evidence:observed});return; }
+        catch(e){nativeIssue=e;}
+      }
+      if(!documented || Date.now()<strictRetry)throw nativeIssue || new Error("Spotify does not expose "+label+". Strict discovery is paused.");
+      const alternative={};
+      try {
+        await pages(documented,label,indexRow,{limit:REST_PAGE,evidence:alternative});
+        if(alternative.total===undefined || alternative.total!==alternative.rows)
+          throw new Error("The documented response does not establish a complete total.");
+        if(observed.total!==undefined && alternative.total!==observed.total)
+          throw new Error("The native and documented playlist totals do not match.");
+        if((alternative.rows||0)<(observed.rows||0))
+          throw new Error("The documented response was smaller than the native response.");
+      } catch(e){
+        throw new Error("Could not verify every item in "+label+" using Spotify. Strict discovery is paused.");
+      }
+    }
+    progress("Checking your complete playlist tree…");
     // Use the tree operation first because the Web API can omit Spotify-owned or
     // unavailable playlists that the desktop client still lists.
     const root=await pages((offset,limit)=>P.RootlistAPI.getContents({offset,limit}),"playlist tree",collectRoot,{wholeRoot:true});
     if(Number.isInteger(root?.totalItemCount) && root.totalItemCount>folderRows)
       throw new Error("Spotify returned an incomplete playlist tree. Strict discovery is paused.");
-    if(typeof P.LibraryAPI?.getTracks==="function")
-      await pages((offset,limit)=>P.LibraryAPI.getTracks({offset,limit}),"Liked Songs",indexRow);
-    else if(rest)
-      await pages((offset,limit)=>rest("/me/tracks?offset="+offset+"&limit="+limit),"Liked Songs",indexRow,{limit:REST_PAGE});
-    else throw new Error("Spotify does not expose Liked Songs. Strict discovery is paused.");
-    const lists=[...playlists];let i=0;
+    progress("Checking all Liked Songs…");
+    await verifyRows(
+      typeof P.LibraryAPI?.getTracks==="function" ? (offset,limit)=>P.LibraryAPI.getTracks({offset,limit}) : null,
+      rest ? (offset,limit)=>rest("/me/tracks?offset="+offset+"&limit="+limit) : null,
+      "Liked Songs");
+    const lists=[...playlists];let i=0,finished=0;
+    progress("Checking playlists: 0/"+lists.length+"…");
     const worker=async()=>{
       while(i<lists.length && !failure){
         const uri=lists[i++];
         try{
-          if(typeof P.PlaylistAPI?.getContents==="function")
-            await pages((offset,limit)=>P.PlaylistAPI.getContents(uri,{offset,limit}),"playlist",indexRow);
-          else if(rest)
-            await pages((offset,limit)=>rest("/playlists/"+uri.split(":")[2]+"/items?offset="+offset+"&limit="+limit),"playlist",indexRow,{limit:REST_PAGE});
-          else throw new Error("Spotify does not expose playlist contents. Strict discovery is paused.");
+          await verifyRows(
+            typeof P.PlaylistAPI?.getContents==="function" ? (offset,limit)=>P.PlaylistAPI.getContents(uri,{offset,limit}) : null,
+            rest ? (offset,limit)=>rest("/playlists/"+uri.split(":")[2]+"/items?offset="+offset+"&limit="+limit) : null,
+            "playlist "+(i)+" of "+lists.length);
+          finished++;
+          if(!failure)progress("Checking playlists: "+finished+"/"+lists.length+"…");
         }catch(e){failure=String(e?.message || "A playlist could not be read completely.");}
       }
     };
     await Promise.all(Array.from({length:Math.min(3,lists.length)},()=>worker()));
     check();
-    return {uris:uriSet,keys:keySet,until:Date.now()+STRICT_MS};
+    return {uris:uriSet,keys:keySet,playlists:lists,until:Date.now()+STRICT_MS};
   }
   async function ensureStrict(S,gen) {
     if(strictCache && Date.now()<strictCache.until){strictStatus=null;return strictCache;}
@@ -294,11 +324,11 @@ MW.sources = (() => {
     strictStatus="Checking all saved songs and playlists…";
     const task=strictIndex(S,gen,rev).then(result=>{
       if(gen!==generation || rev!==strictRevision || scopeOf(S)!==scope)return null;
-      strictCache=result;strictStatus=null;return result;
+      strictCache=result;strictStatus=null;strictRetry=0;return result;
     }).catch(e=>{
       if(gen===generation && rev===strictRevision){
         strictCache=null;strictStatus=String(e?.message || "The library could not be verified. Strict discovery is paused.");
-        strictRetry=Date.now()+15000;
+        strictRetry=Math.max(strictRetry,Date.now()+15000);
       }
       return null;
     }).finally(()=>{if(strictJob===task)strictJob=null;});
@@ -406,10 +436,11 @@ MW.sources = (() => {
     const offset=seeds.length ? round%seeds.length : 0;
     const picked=seeds.length ? [seeds[offset],seeds[(offset+Math.max(1,Math.floor(seeds.length/2)))%seeds.length]] : [];
     const clean=s=>String(s).replace(/["\\:\x00-\x1F]/g," ").trim().slice(0,90);
+    let searchSucceeded=false;
     const search=(field,value,source,page=0)=>{
       const s=clean(value);if(!s)return Promise.resolve();
       return get("/search?type=track&limit=10&q="+encodeURIComponent(field+':"'+s+'"')+(page?"&offset="+(page*10):""),20*MINUTE)
-        .then(r=>consume(r?.tracks,"items",source,10));
+        .then(r=>{if(Array.isArray(r?.tracks?.items))searchSucceeded=true;consume(r?.tracks,"items",source,10);});
     };
     const page=Math.floor(round/Math.max(1,seeds.length))%4;
     const tasks=[...new Set(picked.map(s=>s.label).filter(Boolean))].map(s=>search("artist",s,"artist",page));
@@ -425,6 +456,23 @@ MW.sources = (() => {
           tasks.push(readPlaylist(item.uri,40).then(r=>consume(r,"items","playlist-discovery",40)));
         }
       }
+    }
+    // Use the installed native Spotify playlist recommendations operation.
+    // The method returns metadata from the same recommendation provider shown
+    // at the bottom of Spotify playlists. No private requests are constructed.
+    const recs=S.Platform?.PlaylistAPI?.getRecommendedTracks;
+    const recommendedFrom=uri=>{
+      if(typeof recs!=="function" || !playlistURI(uri))return Promise.resolve();
+      const skip=[...new Set([...map.keys(),...discoveries.keys()])].slice(-60)
+        .filter(x=>TRACK.test(x)).map(x=>x.split(":")[2]);
+      return cached("native-recs:"+uri+":"+round,5*MINUTE,
+        ()=>recs.call(S.Platform.PlaylistAPI,uri,skip,20))
+        .then(r=>consume(r,"items","discovery",20));
+    };
+    const recSeeds=[...new Set([playlistURI(l.context),...arr(membership?.playlists)].filter(Boolean))];
+    if(explore>0 && recSeeds.length && typeof recs==="function"){
+      // Rotate through user's verified playlists, not only the first liked tracks.
+      tasks.push(recommendedFrom(recSeeds[round%recSeeds.length]));
     }
     // GraphQL — только встроенные определения из работающего клиента.
     const graph=S.GraphQL, op=graph?.Definitions?.queryArtistOverview ?? graph?.QueryDefinitions?.queryArtistOverview;
@@ -457,6 +505,27 @@ MW.sources = (() => {
       })());
     }
     await Promise.all(tasks);
+    const novel=t=>!t.liked && !excluded.has(t.uri) && !excludedKeys.has(fingerprint(t));
+    if(strictMode && ![...map.values(),...Array.from(discoveries.values()).filter(r=>Date.now()-r.time<=20*MINUTE).map(r=>r.track)].some(novel)){
+      // Do not stop at the first page of a familiar artist: the top ten hits
+      // may all be in the user's playlists. At most two more bounded rounds.
+      for(let retry=1;retry<=2;retry++){
+        if(gen!==generation || strictRev!==strictRevision || requestCount>=budget)break;
+        const more=[];
+        if(recSeeds.length>retry && typeof recs==="function")
+          more.push(recommendedFrom(recSeeds[(round+retry)%recSeeds.length]));
+        if(searchSucceeded && seeds.length){
+          const nextSeeds=[seeds[(offset+retry*2)%seeds.length],seeds[(offset+retry*2+1)%seeds.length]];
+          for(const x of [...new Set(nextSeeds.map(y=>y.label).filter(Boolean))])
+            more.push(search("artist",x,"artist",(page+retry)%4));
+          if(genres.length && retry===1)
+            more.push(search("genre",genres[(round+retry)%genres.length],"discovery",1));
+        }
+        if(!more.length)break;
+        await Promise.all(more);
+        if([...map.values()].some(novel))break;
+      }
+    }
     // Храним каталог последних нескольких раундов, а не только одну выдачу.
     // Не переносим кэш между сессиями другого аккаунта.
     if(gen!==generation || scopeOf(S)!==scope || (strictMode && strictRev!==strictRevision))return [];
@@ -851,14 +920,23 @@ MW.feedback = (() => {
 MW.queue = (() => {
   const limit = 5;
   const settleMs = 15000;
+  const hostTimeoutMs = 10000;
   const owned = new Map();
-  let last = [];
+  // An ambiguous host response must not cause an automatic duplicate. Keep each
+  // unconfirmed URI out of this session's recommendations until Spotify reports it.
+  const quarantine = new Set();
+  let last = [], lastStatus = "idle";
   let chain = Promise.resolve();
 
   function spotify() { return globalThis.Spicetify; }
   function rawUri(item) {
-    const t = item?.contextTrack ?? item?.track ?? item;
-    return typeof t === "string" ? t : t?.uri ?? "";
+    let t = item;
+    for (let i = 0; i < 3 && t; i++) {
+      if (typeof t === "string") return t;
+      if (typeof t.uri === "string") return t.uri;
+      t = t.contextTrack ?? t.track;
+    }
+    return "";
   }
   function song(uri) { return typeof uri === "string" && /^spotify:track:[0-9A-Za-z]{22}$/.test(uri); }
   function snapshot() {
@@ -872,9 +950,17 @@ MW.queue = (() => {
       const uri = rawUri(row);
       if (uri) ahead.add(uri);
     }
-    const item = data?.item?.uri ? data.item : q?.track?.contextTrack ?? q?.track?.track ?? q?.track ?? null;
+    const candidate = rawUri(data?.item) ? data.item : q?.track ?? q?.current ?? q?.currentTrack ?? null;
+    const item = candidate?.contextTrack ?? candidate?.track ?? candidate;
     const uri = rawUri(item);
     const now = Date.now();
+    for (const id of quarantine) {
+      if (id === uri) quarantine.delete(id);
+      else if (ahead.has(id)) {
+        owned.set(id, { t: now, seen: true });
+        quarantine.delete(id);
+      }
+    }
     for (const [id, entry] of owned) {
       if (id === uri) owned.delete(id);
       else if (ahead.has(id)) entry.seen = true;
@@ -889,7 +975,7 @@ MW.queue = (() => {
   }
   function excluded() {
     const s = snapshot();
-    return new Set([...s.ahead, ...(s.uri ? [s.uri] : []), ...owned.keys()]);
+    return new Set([...s.ahead, ...(s.uri ? [s.uri] : []), ...owned.keys(), ...quarantine]);
   }
   function pending() { snapshot(); return new Set(owned.keys()); }
   function serialized(job) {
@@ -897,10 +983,23 @@ MW.queue = (() => {
     chain = result.catch(() => {});
     return result;
   }
+  // Uncancelable host commands may still complete after this deadline: do not
+  // retry them. The caller may inspect Spotify's actual state afterwards.
+  async function bounded(fn, label) {
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(fn),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Spotify did not confirm ${label} in time. Check the player.`)), hostTimeoutMs);
+        })
+      ]);
+    } finally { clearTimeout(timer); }
+  }
   function pick(rows, s) {
-    const skip = new Set([...s.ahead, s.uri, ...owned.keys()]);
+    const skip = new Set([...s.ahead, s.uri, ...owned.keys(), ...quarantine]);
     const result = [];
-    const room = limit - owned.size;
+    const room = Math.max(0, limit - owned.size);
     for (const t of Array.isArray(rows) ? rows : []) {
       if (result.length >= room) break;
       const id = rawUri(t);
@@ -910,56 +1009,103 @@ MW.queue = (() => {
     }
     return result;
   }
-  function restrictedSkip(s) {
+  function isMusic(s) {
     const m = s.item?.metadata || {};
     const marker = [s.item?.type, s.item?.mediaType, m.media_type].some(v => String(v).toLowerCase() === "ad");
+    return song(s.uri) && !marker && m.is_advertisement !== "true" && m.is_advertisement !== true;
+  }
+  function restrictedSkip(s) {
     const r = s.data?.restrictions;
-    return !song(s.uri) || marker || m.is_advertisement === "true" || m.is_advertisement === true ||
-      r?.canSkipNext === false || Boolean(r?.disallowSkippingNextReasons?.length);
+    return !isMusic(s) || r?.canSkipNext === false || Boolean(r?.disallowSkippingNextReasons?.length);
+  }
+  function paused(s, P) {
+    if (typeof s.data?.isPaused === "boolean") return s.data.isPaused;
+    try { return typeof P?.isPlaying === "function" && P.isPlaying() === false; }
+    catch { return false; }
+  }
+  async function resumeIfPaused(s, P) {
+    if (!isMusic(s) || !paused(s, P) || s.data?.restrictions?.canResume === false ||
+        s.data?.restrictions?.disallowResumingReasons?.length) return false;
+    const api = spotify()?.Platform?.PlayerAPI;
+    const resume = typeof api?.resume === "function" ? api.resume.bind(api) :
+      typeof P?.play === "function" ? P.play.bind(P) : null;
+    if (!resume) return false;
+    try { await bounded(resume, "resuming playback"); }
+    catch (_) { throw new Error("Spotify could not confirm that playback resumed. Check the player."); }
+    return true;
+  }
+  async function observe(ids, ms = 1500) {
+    const until = Date.now() + ms;
+    do {
+      const s = snapshot();
+      if (ids.every(id => id === s.uri || s.ahead.has(id))) return true;
+      if (Date.now() >= until) break;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (true);
+    return false;
   }
   async function append(ids) {
     if (!ids.length) return [];
     const S = spotify();
     const ctx = ids.map(uri => ({ uri }));
-    // Select before invoking. Retrying after a failure could enqueue twice.
-    const add = typeof S?.addToQueue === "function" ? S.addToQueue.bind(S) :
-      typeof S?.Platform?.PlayerAPI?.addToQueue === "function" ?
-        S.Platform.PlayerAPI.addToQueue.bind(S.Platform.PlayerAPI) : null;
+    // Choose before invoking. Retrying after an ambiguous failure could enqueue twice.
+    const api = S?.Platform?.PlayerAPI;
+    const add = typeof api?.addToQueue === "function" ? api.addToQueue.bind(api) :
+      typeof S?.addToQueue === "function" ? S.addToQueue.bind(S) : null;
     if (!add) throw new Error("This Spotify version does not provide a queue API.");
-    const res = add(ctx);
-    if (res && typeof res.then === "function") {
-      await res;
-    } else if (!ids.every(id => snapshot().ahead.has(id))) {
-      // Some versions expose a wrapper even before its host queue is ready.
+    for (const id of ids) quarantine.add(id);
+    try {
+      let confirmedByPromise = false;
+      await bounded(async () => {
+        const res = add(ctx);
+        confirmedByPromise = Boolean(res && typeof res.then === "function");
+        await res;
+      }, "adding tracks");
+      if (!confirmedByPromise && !(await observe(ids))) {
+        throw new Error("Unconfirmed queue write");
+      }
+    } catch (_) {
+      // May have succeeded in part or may settle later. Read-only reconciliation
+      // is safe; never resubmit these URIs after an ambiguous result.
+      snapshot();
       throw new Error("Spotify did not confirm the queue addition. Check the queue before trying again.");
     }
     const now = Date.now();
-    for (const id of ids) owned.set(id, { t: now, seen: false });
+    for (const id of ids) {
+      quarantine.delete(id);
+      if (!owned.has(id)) owned.set(id, { t: now, seen: false });
+    }
     return ids;
   }
   function submit(rows, launch) {
     return serialized(async () => {
-      last = [];
+      last = []; lastStatus = "idle";
       const s = snapshot(), P = spotify()?.Player;
-      if (!P || !s.readable) throw new Error("The Spotify queue is not available yet. Open Spotify and try again.");
+      if (!P || !s.readable) throw new Error("The Spotify queue is not available yet. Play a track in Spotify and try again.");
       const ids = pick(rows, s);
-      if (!ids.length) return 0;
-      if (launch && !s.uri && !s.ahead.size && !owned.size) {
-        // Idle and empty only. playUri may replace the context, so never use it on a live queue.
+      if (!ids.length) {
+        if (owned.size >= limit) lastStatus = "full";
+        else if ((Array.isArray(rows) ? rows : []).some(t => quarantine.has(rawUri(t)))) lastStatus = "quarantined";
+        else lastStatus = "no-candidates";
+        if (launch && await resumeIfPaused(s, P) && lastStatus !== "full") lastStatus = "resumed";
+        return 0;
+      }
+      if (launch && !s.uri && !s.ahead.size && !owned.size && !quarantine.size) {
+        // Idle and empty only. playUri may replace the context; never use it on a live queue.
         if (typeof P.playUri !== "function") throw new Error("Spotify does not support launching a track.");
         const first = ids.shift();
-        await P.playUri(first);
-        last = [first];
-        // Remember immediate start until the client publishes its new current item.
+        quarantine.add(first);
+        try { await bounded(() => P.playUri(first), "starting playback"); }
+        catch (_) { snapshot(); throw new Error("Spotify could not confirm that playback started. Check the player."); }
+        last = [first]; lastStatus = "added";
+        quarantine.delete(first);
         owned.set(first, { t: Date.now(), seen: false });
       }
       const added = await append(ids);
       last = [...last, ...added];
-      // Paused track is kept in position. Do not attempt to resume a restricted item.
-      if (launch && s.uri && s.data?.isPaused === true && s.data?.restrictions?.canResume !== false &&
-          !s.data?.restrictions?.disallowResumingReasons?.length && typeof P.play === "function") {
-        await P.play();
-      }
+      if (last.length) lastStatus = "added";
+      // Re-read state before resuming rather than using stale paused metadata.
+      if (launch && s.uri) await resumeIfPaused(snapshot(), P);
       return last.length;
     });
   }
@@ -969,10 +1115,12 @@ MW.queue = (() => {
       if (restrictedSkip(s) || typeof P?.next !== "function") {
         throw new Error("This item cannot be skipped right now in Spotify.");
       }
-      await P.next();
+      try { await bounded(() => P.next(), "skipping to the next track"); }
+      catch (_) { throw new Error("Spotify did not confirm the skip. Check the player."); }
     });
   }
   return { current, excluded, pending, get lastAdded() { return last.slice(); },
+    get lastStatus() { return lastStatus; },
     enqueue: tracks => submit(tracks, false), start: tracks => submit(tracks, true), next };
 })();
 
@@ -980,7 +1128,7 @@ MW.queue = (() => {
 MW.ui = (() => {
   "use strict";
   const svg = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2 12h2l2-6 3 13 3-16 3 16 3-12 2 5h2"/></g></svg>';
-  const initial = () => ({active:false,loading:false,repeatOne:false,error:"",message:"",discovery:.3,current:null,upcoming:[],profileCount:0});
+  const initial = () => ({active:false,loading:false,startRequested:false,repeatOne:false,error:"",message:"",discovery:.3,current:null,upcoming:[],profileCount:0});
   let state=initial(),top,menu,floating,mounted=false,host,dialog,view,lastQueue="",lastLive=null;
   const el=(tag,cls,label)=>{
     const n=document.createElement(tag);
@@ -1108,7 +1256,7 @@ MW.ui = (() => {
     caps.append(el("i","dot"),el("span",null,"Personal radio"));tagline.append(tag,close);head.append(caps,tagline);
     mast.append(art(),head,el("h2",null,"My Wave"),el("p",null,"Rediscover your favorites and find something new."));
     const body=el("div","body");desk.append(mast,body);
-    const actionWrap=el("div","action-wrap"),actions=el("div","controls"),play=btn("Start My Wave","play",()=>invoke(state.active?"stop":"start")),next=btn("Next track",null,()=>invoke("next")),refresh=btn("Refresh picks",null,()=>invoke("refresh"));
+    const actionWrap=el("div","action-wrap"),actions=el("div","controls"),play=btn("Start Wave","play",()=>invoke(state.active?"stop":"start")),next=btn("Next track",null,()=>invoke("next")),refresh=btn("Refresh picks",null,()=>invoke("refresh"));
     actions.append(play,next,refresh);
     const hint=el("p","action-hint","My Wave adds recommendations without removing existing queued tracks.");
     const status=el("div","statusbox");status.setAttribute("role","status");status.setAttribute("aria-live","polite");
@@ -1159,10 +1307,14 @@ MW.ui = (() => {
     const v=view,t=state.current,active=!!state.active,loading=!!state.loading;
     v.repeatWarning.hidden=!state.repeatOne;
     v.desk.dataset.live=active?"1":"0";set(v.tag,loading?"Finding picks…":active?"On air":"Off");
-    set(v.play,active?"Stop My Wave":"Start My Wave");v.play.disabled=loading&&!active;v.next.disabled=loading||!active;v.refresh.disabled=loading;
-    set(v.hint,active?"Stopping My Wave prevents new recommendations, but keeps tracks already queued.":"My Wave adds recommendations without removing existing queued tracks.");
+    set(v.play,active?"Stop Wave":loading?"Start when ready":"Start Wave");
+    // Start intent is accepted by the controller even while an inactive preview is running.
+    // Stop remains available during active requests to allow cancellation.
+    v.play.disabled=false;v.next.disabled=loading||!active;v.refresh.disabled=loading;
+    v.play.setAttribute("aria-label",active?"Stop Wave":loading?"Start Wave when recommendations are ready":"Start Wave");
+    set(v.hint,active?"Stopping My Wave prevents new recommendations, but keeps tracks already queued.":loading?(state.startRequested?"Start requested. My Wave will start when the current check finishes.":"Preview is loading. Select Start when ready to begin as soon as it finishes."):"My Wave adds recommendations without removing existing queued tracks.");
     const err=short(typeof state.error==="string"?state.error:state.error?.message,280);
-    v.status.dataset.error=err?"1":"0";set(v.status,err||short(state.message,280)||(loading?"Finding music for you…":""));
+    v.status.dataset.error=err?"1":"0";set(v.status,err||short(state.message,280)||(loading?(active?"Finding music for you…":"Preparing your recommendations…"):""));
     set(v.title,short(t?.name)||"No track playing");set(v.artist,short(t?.artist));set(v.album,short(t?.album));v.album.hidden=!t?.album;paintCover(v.nowArt,t?.image);
     set(v.reason,short(t?.reason));v.reason.hidden=!t?.reason;
     [v.up,v.down,v.ban].forEach(b=>{b.disabled=!t?.uri||!active||loading;});
@@ -1210,6 +1362,7 @@ MW.ui = (() => {
 })();
 
 
+
 // MyWave controller — only active after an explicit start.
 MW.app = (() => {
   const KEY = "mywave:settings:v1";
@@ -1221,15 +1374,18 @@ MW.app = (() => {
   } catch (_) {}
   let active = false, loading = false, generation = 0, message = "", error = "";
   let upcoming = [], pending = new Map(), lastCurrent = "";
-  let busy = null, lastFill = 0, autoTimer = null;
+  let busy = null, lastFill = 0, autoTimer = null, startRequested = false, startRequestId = 0, queuePhase = false, feedbackUnavailable = false;
   const settings = () => ({discovery});
   const shownPending = () => Array.from(pending.values()).filter(x=>discovery<.999 || x.strictGeneration===generation).map(x=>x.track);
   function current() { try { return MW.queue.current(); } catch (_) { return null; } }
+  function safeFeedbackStop() { try { MW.feedback.stop(); } catch (_) {} }
   function status() {
     const cur = current();
     let profileCount = 0, repeatOne = false; try { repeatOne = Spicetify.Player.getRepeat?.() === 2; } catch (_) {}
     try { profileCount = Object.keys(MW.feedback.get().tracks || {}).length; } catch (_) {}
-    try { MW.ui.update({active, loading, message, error, discovery, current:cur, upcoming:upcoming.slice(0,10), profileCount, repeatOne}); } catch (e) { console.warn("[MyWave UI] Update failed"); }
+    const progress = loading && discovery>=.999 && !queuePhase ? MW.sources.strictStatus : null;
+    const visibleMessage = startRequested ? "Start requested. Waiting for the current library check. " + (progress || "") : (progress || message);
+    try { MW.ui.update({active, loading, message:visibleMessage, error, discovery, current:cur, upcoming:upcoming.slice(0,10), profileCount, repeatOne, startRequested}); } catch (e) { console.warn("[MyWave UI] Update failed"); }
   }
   function notify(text) { try { Spicetify.showNotification(text); } catch (_) {} }
   function getExcluded() {
@@ -1254,7 +1410,7 @@ MW.app = (() => {
   async function fill(mode) {
     if (busy) return busy;
     const token = generation, cfg = settings();
-    lastFill=Date.now(); loading = true; error = ""; message = "Finding tracks for your taste…"; status();
+    lastFill=Date.now(); loading = true; queuePhase=false; error = ""; message = cfg.discovery>=.999?"Checking your saved songs and playlists…":"Finding tracks for your taste…"; status();
     const work = (async () => {
       try {
         const profile = MW.feedback.get();
@@ -1277,6 +1433,7 @@ MW.app = (() => {
         const needed = mode==="start" ? 5 : Math.max(0, 5-pending.size);
         const add = ranked.slice(0,needed);
         if(!add.length) { message = "Your Wave already has enough upcoming tracks."; return true; }
+        queuePhase=true; message="Adding recommendations to the Spotify queue…"; status();
         const n = await (mode==="start" ? MW.queue.start(add) : MW.queue.enqueue(add));
         if(token!==generation) return false;
         const accepted = MW.queue.lastAdded && Array.isArray(MW.queue.lastAdded) ? new Set(MW.queue.lastAdded) : null;
@@ -1285,22 +1442,22 @@ MW.app = (() => {
         if(cur) pending.delete(cur.uri);
         upcoming = [...shownPending(), ...ranked.filter(x=>!pending.has(x.uri)&&x.uri!==cur?.uri)];
         lastFill=Date.now();
-        if (!n && mode==="start") {
-          active=false; message="Spotify did not accept new tracks. Check your connection and try again."; return false;
+        if (!n && mode==="start" && !["full","resumed"].includes(MW.queue.lastStatus)) {
+          active=false; message=MW.queue.lastStatus==="quarantined"?"Waiting for Spotify to confirm the previous queue request. Try again later.":"No unqueued recommendations accepted by Spotify. Try Refresh."; return false;
         }
-        message = n ? "Wave added "+n+" tracks." : "Wave is learning your preferences.";
+        message = n ? "Wave added "+n+" tracks." : "Your existing Wave queue is ready."; if(feedbackUnavailable) message+=" Taste tracking is currently unavailable.";
         return true;
       } catch (e) {
         if(token!==generation) return false;
-        error = "Could not load recommendations. Check your connection and try again.";
+        error = queuePhase ? "Spotify could not confirm the queue operation. Check the native Queue, then try Refresh." : "Could not load recommendations. Check your connection and try again.";
         message = "";
         if(mode==="start") active=false;
         console.warn("[MyWave] Recommendation request failed");
         return false;
       } finally {
         if(token===generation) {
-          if(!active) MW.feedback.stop();
-          loading=false; status();
+          if(!active) safeFeedbackStop();
+          loading=false; queuePhase=false; status();
         }
       }
     })();
@@ -1313,16 +1470,27 @@ MW.app = (() => {
     if(pending.size<=2 && Date.now()-lastFill>=(discovery>=.999?90000:20000)) void fill("refill");
   }
   async function start() {
-    if(active || loading) return; if(busy){ message="Finishing the previous request. Try again in a few seconds.";status();return; }
-    generation++; active=true; message=""; error="";
-    MW.feedback.start();
+    if(active || startRequested) return;
+    if(busy) {
+      startRequested=true;
+      const id=++startRequestId;
+      status();
+      await Promise.resolve(busy).catch(()=>{});
+      if(!startRequested || id!==startRequestId || active) return;
+      startRequested=false;
+      return start();
+    }
+    generation++; active=true; message="Starting My Wave…"; error="";
+    feedbackUnavailable=false;
+    try { MW.feedback.start(); } catch (_) { feedbackUnavailable=true; }
+    status();
     const ok = await fill("start");
-    if(!ok && !active) MW.feedback.stop();
+    if(!ok && !active) safeFeedbackStop();
     if(ok) notify("My Wave started");
   }
   function stop() {
-    generation++; active=false; loading=false;
-    MW.feedback.stop(); error="";
+    generation++; startRequested=false; startRequestId++; active=false; loading=false; queuePhase=false;
+    safeFeedbackStop(); error="";
     message="Wave stopped. Tracks already added remain in your Spotify queue.";
     status();
   }
@@ -1357,7 +1525,7 @@ MW.app = (() => {
         : "Discovery preference updated.";
       status();
       Promise.resolve(previous).catch(()=>{}).then(()=>{
-        if(token===generation && !busy) void fill(active?"refill":"preview");
+        if(token===generation && !busy && active) void fill("refill");
       });
       return;
     }
@@ -1372,7 +1540,7 @@ MW.app = (() => {
     MW.ui.mount();
     status();
     Spicetify.Player.addEventListener("songchange", auto);
-    autoTimer=setInterval(auto,15000);
+    autoTimer=setInterval(auto,1000);
   }
   function destroy() {
     stop(); clearInterval(autoTimer);

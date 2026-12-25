@@ -12,7 +12,7 @@ const track = (n, extra={})=>({uri:uri(n),name:'Test track '+n,artist:'Test arti
 const raw = (n)=>({id:fixtureID(n),type:'track',uri:uri(n),name:'Test track '+n,artists:[{id:fixtureID(n),uri:artistURI(n),name:'Test artist '+n}],duration_ms:180000,album:{name:'Album '+n,images:[]}});
 const item = n=>({uri:uri(n),name:'Test track '+n,artists:[{uri:artistURI(n),name:'Test artist '+n}],duration:180000,metadata:{title:'Test track '+n,artist_name:'Test artist '+n,artist_uri:artistURI(n),album_title:'Album '+n,duration:'180000'}});
 const prof=()=>({tracks:{},artists:{},recent:[]});
-function rig() {
+function rig({timerCap=Infinity}={}) {
  const store = new Map(), calls=[], violations=[], queue=[], listeners=new Map();
  const sim={ms:0,pos:0,playing:true}, registrations=[];
  const ls = {getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k),clear:()=>store.clear()};
@@ -40,7 +40,7 @@ function rig() {
  const add=async xs=>{for(const x of (Array.isArray(xs)?xs:[xs])){const u=x?.uri??x;calls.push(['add',u]);queue.push({contextTrack:{uri:u}});}};
  const Spicetify={Player,Queue,addToQueue:add,LocalStorage:{get:ls.getItem,set:ls.setItem,remove:ls.removeItem},showNotification:()=>{},CosmosAsync:{get:mockGet,post:blocked('unexpected POST'),put:blocked('unexpected PUT'),del:blocked('unexpected DELETE')},PopupModal:{},Menu:{Item:class { constructor(label,_selected,action){registrations.push({label,action})} register(){} deregister(){} }},Topbar:{Button:class{constructor(label,_svg,action){registrations.push({label,action})}}},Platform:{LocalStorageAPI:{namespace:'qa',getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,structuredClone(v)),clearItem:k=>store.delete(k)},PlayerAPI:{getState:()=>({item:data.item}),getQueue:async()=>Queue,addToQueue:add},LibraryAPI:{},PlaylistAPI:{}}};
  const ctx=vm.createContext({console,URL,URLSearchParams,localStorage:ls,Spicetify,performance:{now:()=>sim.ms},
-    setTimeout,clearTimeout,setInterval:()=>1,clearInterval:()=>{},fetch:blocked('fetch'),XMLHttpRequest:blocked('XHR'),WebSocket:blocked('WebSocket'),Audio:blocked('Audio'),navigator:{},document:{visibilityState:'visible',addEventListener(){},removeEventListener(){}},
+    setTimeout:(fn,ms,...args)=>setTimeout(fn,Math.min(ms,timerCap),...args),clearTimeout,setInterval:()=>1,clearInterval:()=>{},fetch:blocked('fetch'),XMLHttpRequest:blocked('XHR'),WebSocket:blocked('WebSocket'),Audio:blocked('Audio'),navigator:{},document:{visibilityState:'visible',addEventListener(){},removeEventListener(){}},
  });
  ctx.window=ctx;ctx.globalThis=ctx;
  vm.runInContext('const MW={};globalThis.TEST_MW=MW;',ctx);
@@ -248,6 +248,91 @@ async function test(name,fn){await fn();passed++;console.log('PASS '+name)}
    assert.ok(!calls.some(x=>x[0]==='add'&&x[1]===uri(9998)),'cancelled pre-strict batch leaked into the queue');
    assert.ok(calls.some(x=>x[0]==='add'&&x[1]===uri(9999)),'fresh strict batch was not queued');
    assert.ok(states.at(-1).upcoming.every(x=>x.uri!==uri(9998)),'stale recommendation still shown in strict preview');
+   mw.app.destroy();
+ });
+ await test('Start during an in-flight preview is not dropped and eventually queues recommendations',async()=>{
+   const {mw,ctx,calls}=rig(), requests=[], states=[];
+   const normalize=mw.sources.normalize;
+   let finishPreview;
+   const deferred=new Promise(resolve=>{finishPreview=resolve;});
+   mw.sources={normalize,strictStatus:null,collect:async(_p,cfg)=>{
+     requests.push(cfg.discovery);
+     return requests.length===1?deferred:[track(9901)];
+   }};
+   mw.ui={mount(){},update:s=>states.push(s),destroy(){}};
+   new vm.Script(fs.readFileSync(path.join(root,'src','main.js'),'utf8'),{filename:'main.js'}).runInContext(ctx);
+   const preview=mw.app.refresh();assert.ok(states.at(-1).loading);
+   const start=mw.app.start();
+   finishPreview([track(9900)]);
+   await Promise.all([preview,start]);await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));
+   assert.ok(calls.some(x=>x[0]==='add'&&(x[1]===uri(9900)||x[1]===uri(9901))),'Start intent was silently discarded while preview was pending');
+   assert.equal(states.at(-1).active,true);assert.equal(states.at(-1).loading,false);
+   mw.app.destroy();
+ });
+ await test('optional feedback initialization failure does not leave Start silently stuck',async()=>{
+   const {mw,ctx,calls}=rig(), states=[];
+   const normalize=mw.sources.normalize;
+   mw.sources={normalize,strictStatus:null,collect:async()=>[track(9920)]};
+   mw.feedback.start=()=>{throw new Error('Synthetic feedback API incompatibility');};
+   mw.ui={mount(){},update:s=>states.push(s),destroy(){}};
+   new vm.Script(fs.readFileSync(path.join(root,'src','main.js'),'utf8'),{filename:'main.js'}).runInContext(ctx);
+   await mw.app.start();
+   assert.ok(calls.some(x=>x[0]==='add'&&x[1]===uri(9920)),'optional feedback failure must not block queue');
+   assert.equal(states.at(-1).loading,false);
+   assert.equal(states.at(-1).active,true);
+   mw.app.destroy();
+ });
+ await test('strict Start gives a clear terminal status when membership fails or the unknown pool is empty',async()=>{
+   const message='Could not completely read playlist from Spotify. Strict discovery is paused.';
+   for(const strictStatus of [message,null]){
+     const {mw,ctx,calls}=rig(), states=[];
+     ctx.localStorage.setItem('mywave:settings:v1',JSON.stringify({discovery:1}));
+     let finish;
+     const checking=new Promise(resolve=>{finish=resolve;});
+     let statusText='Checking saved songs and playlists (fixture 1/3).';
+     mw.sources={normalize:mw.sources.normalize,get strictStatus(){return statusText},collect:async()=>checking};
+     mw.ui={mount(){},update:s=>states.push(s),destroy(){}};
+     new vm.Script(fs.readFileSync(path.join(root,'src','main.js'),'utf8'),{filename:'main.js'}).runInContext(ctx);
+     const start=mw.app.start();
+     mw.app.status();
+     assert.ok(states.at(-1).loading&&states.at(-1).message.includes('fixture 1/3'),'show strict scan progress while waiting');
+     statusText=strictStatus;finish([]);
+     await start;
+     const final=states.at(-1);
+     assert.equal(final.active,false);
+     assert.equal(final.loading,false);
+     const detail=String(final.error||final.message||'');
+     assert.ok(detail.length>10,'must explain why Start did not add tracks');
+     if(strictStatus)assert.ok(detail.includes(message)||/playlist|library|verified/i.test(detail));
+     else assert.ok(/new|unknown|fresh|recommend/i.test(detail));
+     assert.ok(!calls.some(x=>x[0]==='add'||x[0]==='play'));
+     mw.app.destroy();
+   }
+ });
+ await test('unconfirmed native queue operation times out and does not permanently block Start or retry the same URIs',async()=>{
+   const {mw,ctx,Spicetify,calls}=rig({timerCap:25}), states=[], attempts=[];
+   const add=Spicetify.Platform.PlayerAPI.addToQueue;
+   let hung=true, picks=[track(9950)];
+   Spicetify.Platform.PlayerAPI.addToQueue=xs=>{
+     attempts.push(...xs.map(x=>x.uri));
+     return hung?new Promise(()=>{}):add(xs);
+   };
+   mw.sources={normalize:mw.sources.normalize,collect:async()=>picks,strictStatus:null};
+   mw.ui={mount(){},update:s=>states.push(s),destroy(){}};
+   new vm.Script(fs.readFileSync(path.join(root,'src','main.js'),'utf8'),{filename:'main.js'}).runInContext(ctx);
+   const first=mw.app.start();
+   const settled=await Promise.race([first.then(()=>true),new Promise(resolve=>setTimeout(()=>resolve(false),500))]);
+   assert.equal(settled,true,'controller was left indefinitely loading by non-settling host API');
+   assert.equal(states.at(-1).loading,false);
+   assert.ok(states.at(-1).error||states.at(-1).message,'show queue failure clearly');
+   assert.ok(mw.queue.excluded().has(uri(9950)),'unconfirmed write must be quarantined before retry');
+   mw.app.stop();hung=false;
+   assert.equal(await mw.queue.enqueue([track(9950)]),0);assert.equal(mw.queue.lastStatus,'quarantined');
+   assert.deepEqual(attempts,[uri(9950)],'must not retry ambiguous write');
+   picks=[track(9951)];
+   await mw.app.start();
+   assert.ok(calls.some(x=>x[0]==='add'&&x[1]===uri(9951)),'retry with a fresh track should work after timeout');
+   assert.equal(states.at(-1).loading,false);
    mw.app.destroy();
  });
  await test('finished script loads from actual bundle, attaches controls but never plays on startup; cleanup removes listeners',()=>{
