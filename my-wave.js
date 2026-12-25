@@ -11,6 +11,7 @@ MW.sources = (() => {
   const MINUTE = 60000;
   const mem = new Map(), jobs = new Map(), discoveries = new Map();
   let cooldownUntil = 0, seedRound=0, nextRotation=0, scope=null, generation=0;
+  let strictCache=null, strictJob=null, strictStatus=null, strictRevision=0, strictRetry=0;
   const arr = a => Array.isArray(a) ? a : [];
   const txt = (...v) => {
     const s = v.find(x => typeof x === "string" && x.trim());
@@ -60,6 +61,7 @@ MW.sources = (() => {
     if(current===scope) return;
     scope=current; generation++; mem.clear(); jobs.clear(); discoveries.clear();
     cooldownUntil=seedRound=nextRotation=0;
+    invalidateStrict();
   }
   // Кэш только в RAM. Не повторяем автоматически запрос после ошибки / таймаута.
   function cached(key, ttl, task, api=false) {
@@ -121,6 +123,187 @@ MW.sources = (() => {
       .map(a=>asArtist(txt(a?.uri,a?.data?.uri,a?.artist?.uri,a?.data?._uri)))
       .filter(Boolean).slice(0,12);
   }
+
+  // Strict mode: check every accessible saved track and every playlist in the
+  // complete native library tree. Never silently treat a failed scan as empty.
+  const WRONG_URI=/^spotify:(?:episode|show|chapter|audiobook|local|ad|video|clip|artist|album|collection):/;
+  const playlistURI=u=>{
+    const m=typeof u==="string" && u.match(/^spotify:(?:user:[^:]+:)?playlist:([A-Za-z0-9]{22})$/);
+    return m ? "spotify:playlist:"+m[1] : "";
+  };
+  const fingerprint=t=>{
+    const norm=s=>typeof s==="string"?s.normalize("NFKC").toLowerCase().trim().replace(/\s+/g," "):"";
+    const n=norm(t?.name), a=norm(t?.artist);
+    return n && a ? a+"\u0000"+n : "";
+  };
+  function markKnown(raw,uriSet,keySet,verify=false) {
+    const t=unpack(raw);
+    let valid=false, other=false;
+    const add=u=>{
+      if(typeof u!=="string")return;
+      if(TRACK.test(u)){uriSet.add(u);valid=true;}
+      else if(WRONG_URI.test(u))other=true;
+    };
+    add(t.uri);add(t._uri);add(raw?.uri);add(raw?.track?.uri);
+    add(t.linked_from?.uri);add(t.linkedFrom?.uri);
+    if((t.type==="track" || raw?.track===t) && /^[A-Za-z0-9]{22}$/.test(t.id || ""))add("spotify:track:"+t.id);
+    // Membership has to include unavailable tracks too. Normalize a copy only to
+    // obtain a title/artist fingerprint without using playability as a filter.
+    if(valid && keySet){
+      const aa=arr(t.artists?.items ?? t.artists).map(a=>a?.data ?? a);
+      const key=fingerprint({name:txt(t.name,t.metadata?.title,t.title),
+        artist:txt(artistName(aa[0]),artistName(t.artist),t.metadata?.artist_name)});
+      if(key)keySet.add(key);
+    }
+    return valid || other || t.isLocal===true || t.is_local===true || !verify;
+  }
+  const PAGE=200, REST_PAGE=50, MAX_PAGES=350, MAX_ROWS=70000, MAX_PLAYLISTS=200, STRICT_MS=45000;
+  const totalOf=r=>{
+    const ns=[r?.total,r?.totalLength,r?.totalCount,r?.unfilteredTotalLength]
+      .filter(n=>Number.isInteger(n)&&n>=0);
+    return ns.length?Math.max(...ns):null;
+  };
+  const containerOf=r=>Array.isArray(r)?{items:r}:Array.isArray(r?.items)?r:
+    Array.isArray(r?.tracks?.items)?r.tracks:Array.isArray(r?.data?.items)?r.data:null;
+  function invalidateStrict(){
+    strictRevision++;strictCache=null;strictJob=null;strictStatus=null;strictRetry=0;
+  }
+  async function strictIndex(S,gen,rev) {
+    const uriSet=new Set(), keySet=new Set(), playlists=new Set();
+    let requests=0, rows=0, folderRows=0;
+    let failure="";
+    const deadline=Date.now()+60000;
+    const check=()=>{
+      if(failure)throw new Error(failure);
+      if(gen!==generation || rev!==strictRevision || scopeOf(S)!==scope)
+        throw new Error("Library changed during the scan. Please try again.");
+      if(Date.now()>deadline || requests>=MAX_PAGES || rows>MAX_ROWS)
+        throw new Error("The library is too large for the safe scan limit. Strict discovery is paused.");
+    };
+    const request=async(fn,label)=>{
+      check();requests++;
+      let timer;
+      try{
+        const value=await Promise.race([Promise.resolve().then(fn),
+          new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("timeout")),3500);})]);
+        if(value?.error || value?.errors?.length || !value)throw new Error("invalid");
+        return value;
+      }catch{
+        throw new Error("Could not completely read "+label+" from Spotify. Strict discovery is paused.");
+      }finally{clearTimeout(timer);}
+    };
+    const pageKey=page=>page.map(x=>txt(x?.uid,x?.rowId,unpack(x).uri,x?.uri,x?.type)).join("|");
+    async function pages(fetch,label,visit,{limit=PAGE,wholeRoot=false}={}){
+      let offset=0, expected=null;
+      const seen=new Set();
+      while(true){
+        const r=await request(()=>fetch(offset,limit),label), c=containerOf(r);
+        if(!c)throw new Error("Spotify returned an incomplete "+label+" response.");
+        const page=c.items, total=totalOf(c);
+        if(total!==null){
+          if(expected!==null && expected!==total)throw new Error("The "+label+" changed during the scan. Please try again.");
+          expected=total;
+        }
+        if(page.length){
+          const key=pageKey(page);
+          if(seen.has(key))throw new Error("Spotify repeated a "+label+" page. Strict discovery is paused.");
+          seen.add(key);
+        }
+        rows+=page.length;
+        if(rows>MAX_ROWS)throw new Error("The library is too large for the safe scan limit. Strict discovery is paused.");
+        for(const row of page)visit(row);
+        offset+=page.length;
+        if(expected!==null && offset>expected)throw new Error("Spotify returned conflicting "+label+" totals.");
+        if(expected!==null && offset===expected){
+          if(c.next || c.hasMore===true)throw new Error("Spotify marked the "+label+" as incomplete.");
+          return r;
+        }
+        if("next" in c && c.next===null && expected===null && c.hasMore!==true)return r;
+        if(c.hasMore===false && expected===null && !c.next)return r;
+        // RootlistAPI.getContents returns an unfiltered, full nested tree on the
+        // installed client. A paginated root response is handled by the path above.
+        if(wholeRoot && expected===null && !c.next && c.hasMore!==true && c.hasNext!==true)return r;
+        if(!page.length){
+          if(expected!==null || c.next || c.hasMore===true)throw new Error("Spotify returned an incomplete "+label+" page.");
+          return r;
+        }
+        check();
+      }
+    }
+    const P=S.Platform || {};
+    const rest=typeof S.CosmosAsync?.get==="function" ? url=>S.CosmosAsync.get(ORIGIN+url) : null;
+    const indexRow=row=>{
+      if(!markKnown(row,uriSet,keySet,true))throw new Error("A library item has no verifiable track identity. Strict discovery is paused.");
+    };
+    const collectRoot=row=>{
+      folderRows++;
+      if(folderRows>MAX_ROWS)throw new Error("The library is too large for the safe scan limit.");
+      if(!row || typeof row!=="object")throw new Error("Spotify returned an incomplete playlist tree.");
+      const p=row.playlist || row.data || row;
+      const isFolder=row.type==="folder" || p.type==="folder" || /^spotify:folder:/.test(p.uri || "") || Array.isArray(p.items);
+      if(isFolder){
+        const children=p.items;
+        if(!Array.isArray(children) || p.next || p.hasMore===true || p.hasNext===true ||
+          (totalOf(p)!==null && totalOf(p)>children.length))
+          throw new Error("A playlist folder is incomplete. Strict discovery is paused.");
+        for(const x of children)collectRoot(x);
+        return;
+      }
+      const uri=playlistURI(p.uri || row.uri);
+      if(uri){
+        playlists.add(uri);
+        if(playlists.size>MAX_PLAYLISTS)throw new Error("There are too many playlists for the safe scan limit.");
+      }else if(!/^spotify:(?:collection|album|show|artist|episode):/.test(p.uri || "")){
+        throw new Error("A playlist could not be resolved. Strict discovery is paused.");
+      }
+    };
+    if(typeof P.RootlistAPI?.getContents!=="function")
+      throw new Error("Spotify does not expose the complete local playlist tree. Strict discovery is paused.");
+    // Use the tree operation first because the Web API can omit Spotify-owned or
+    // unavailable playlists that the desktop client still lists.
+    const root=await pages((offset,limit)=>P.RootlistAPI.getContents({offset,limit}),"playlist tree",collectRoot,{wholeRoot:true});
+    if(Number.isInteger(root?.totalItemCount) && root.totalItemCount>folderRows)
+      throw new Error("Spotify returned an incomplete playlist tree. Strict discovery is paused.");
+    if(typeof P.LibraryAPI?.getTracks==="function")
+      await pages((offset,limit)=>P.LibraryAPI.getTracks({offset,limit}),"Liked Songs",indexRow);
+    else if(rest)
+      await pages((offset,limit)=>rest("/me/tracks?offset="+offset+"&limit="+limit),"Liked Songs",indexRow,{limit:REST_PAGE});
+    else throw new Error("Spotify does not expose Liked Songs. Strict discovery is paused.");
+    const lists=[...playlists];let i=0;
+    const worker=async()=>{
+      while(i<lists.length && !failure){
+        const uri=lists[i++];
+        try{
+          if(typeof P.PlaylistAPI?.getContents==="function")
+            await pages((offset,limit)=>P.PlaylistAPI.getContents(uri,{offset,limit}),"playlist",indexRow);
+          else if(rest)
+            await pages((offset,limit)=>rest("/playlists/"+uri.split(":")[2]+"/items?offset="+offset+"&limit="+limit),"playlist",indexRow,{limit:REST_PAGE});
+          else throw new Error("Spotify does not expose playlist contents. Strict discovery is paused.");
+        }catch(e){failure=String(e?.message || "A playlist could not be read completely.");}
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(3,lists.length)},()=>worker()));
+    check();
+    return {uris:uriSet,keys:keySet,until:Date.now()+STRICT_MS};
+  }
+  async function ensureStrict(S,gen) {
+    if(strictCache && Date.now()<strictCache.until){strictStatus=null;return strictCache;}
+    if(strictJob)return strictJob;
+    if(Date.now()<strictRetry && strictStatus)return null;
+    const rev=strictRevision;
+    strictStatus="Checking all saved songs and playlists…";
+    const task=strictIndex(S,gen,rev).then(result=>{
+      if(gen!==generation || rev!==strictRevision || scopeOf(S)!==scope)return null;
+      strictCache=result;strictStatus=null;return result;
+    }).catch(e=>{
+      if(gen===generation && rev===strictRevision){
+        strictCache=null;strictStatus=String(e?.message || "The library could not be verified. Strict discovery is paused.");
+        strictRetry=Date.now()+15000;
+      }
+      return null;
+    }).finally(()=>{if(strictJob===task)strictJob=null;});
+    strictJob=task;return task;
+  }
   async function collect(profile={}, settings={}) {
     const S=globalThis.Spicetify;
     if (!S) return [];
@@ -129,10 +312,19 @@ MW.sources = (() => {
     if(Date.now()>=nextRotation){seedRound++;nextRotation=Date.now()+75000;}
     const round=Math.max(0,seedRound-1);
     const explore=Math.max(0, Math.min(1,Number(settings.discovery ?? .35)||0));
+    const strictMode=explore>=.999;
+    if(!strictMode && (strictCache || strictJob || strictStatus))invalidateStrict();
+    const strictRev=strictRevision;
+    const membership=strictMode ? await ensureStrict(S,gen) : null;
+    if(strictMode && !membership)return [];
+    const excluded=new Set(membership?.uris ?? []), excludedKeys=new Set(membership?.keys ?? []);
+    if(strictMode){for(const u of Object.keys(profile?.tracks || {}))if(TRACK.test(u))excluded.add(u);for(const u of arr(profile?.recent))if(TRACK.test(u))excluded.add(u);}
     const map=new Map(), guests=new Map(), known=new Set(), genres=[];
     const add=(raw,source)=>{
+      if(strictMode && (knownTags.has(source)||source==="queue"||source==="context"))markKnown(raw,excluded,excludedKeys);
       const t=normalize(raw,source);
       if (!t) return;
+      if(strictMode && t.liked)markKnown(raw,excluded,excludedKeys);
       if (knownTags.has(source)) {
         if(t.artist) known.add(t.artist.toLowerCase());
         const a=unpack(raw);
@@ -164,7 +356,7 @@ MW.sources = (() => {
         return cached("playlist:"+uri,10*MINUTE,()=>S.Platform.PlaylistAPI.getContents(uri,{offset:0,limit}));
       return get("/playlists/"+uri.split(":")[2]+"/items?limit="+limit);
     };
-    const mixedLists= explore<=0 ? Promise.resolve([]) :
+    const mixedLists= explore<=0 || strictMode ? Promise.resolve([]) :
       typeof S.Platform?.RootlistAPI?.getContents==="function"
       ? cached("native-mix-directory",10*MINUTE,async()=>personalizedLists(await S.Platform.RootlistAPI.getContents()))
       : typeof S.CosmosAsync?.get==="function"
@@ -267,7 +459,7 @@ MW.sources = (() => {
     await Promise.all(tasks);
     // Храним каталог последних нескольких раундов, а не только одну выдачу.
     // Не переносим кэш между сессиями другого аккаунта.
-    if(gen!==generation || scopeOf(S)!==scope)return [];
+    if(gen!==generation || scopeOf(S)!==scope || (strictMode && strictRev!==strictRevision))return [];
     const now=Date.now();
     for(const [uri,row] of discoveries)if(now-row.time>20*MINUTE)discoveries.delete(uri);
     for(const t of map.values())if(freshTags.has(t.source) && !t.liked){
@@ -278,9 +470,14 @@ MW.sources = (() => {
     // Не даем первым страницам лайков вытеснить свежие кандидаты за лимитом массива.
     const fresh=[],regular=[];
     for(const t of map.values())(freshTags.has(t.source)?fresh:regular).push(t);
+    if(strictMode){
+      const liveNow=live(S);
+      for(const row of [liveNow.current,...liveNow.prev,...liveNow.next])markKnown(row,excluded,excludedKeys);
+      return [...fresh,...regular].filter(t=>!t.liked && !excluded.has(t.uri) && !excludedKeys.has(fingerprint(t))).slice(0,240);
+    }
     return [...fresh.slice(0,240),...regular.slice(0,200)];
   }
-  return Object.freeze({normalize,collect});
+  return Object.freeze({normalize,collect,invalidateStrict,get strictStatus(){return strictStatus;}});
 })();
 // My Wave: local, explainable ranking. Inputs are never modified.
 // This module works on candidate metadata only; it never obtains or plays audio.
@@ -297,6 +494,13 @@ MW.rank = (() => {
     return finite(v);
   };
   const sourceKnown = t => /^(liked|saved|library|top|recent|history|current)(?:$|[-_ :])/.test(norm(t.source));
+  // Discovery-only mode treats any saved, listened, or user-queued source
+  // as known. A recommendation mix has its own explicit, distinct source tag.
+  const strictKnownSource = t => {
+    const tag=norm(t.source).replace(/[ _:\-]+/g,"-");
+    if(tag==="playlist-discovery") return false;
+    return sourceKnown(t) || /^(context|queue|queued|playlist|user-playlist|userplaylist|own-playlist|ownplaylist|local-playlist|personal-playlist|collection|recently-played)(?:$|-)/.test(tag);
+  };
   const uriOf = item => typeof item === "string" ? item : item && item.uri;
   // FNV-1a seed hash and Mulberry32: reproducible tests and optional seeded sessions.
   // In normal use each batch starts with fresh ambient randomness.
@@ -354,6 +558,7 @@ MW.rank = (() => {
     if (!limit) return [];
     profile = profile || {}; settings = settings || {};
     const discovery = clamp(finite(settings.discovery, .30), 0, 1);
+    const strictDiscovery = discovery >= .999;
     const temperature = clamp(finite(settings.temperature,.95), .35, 3);
     const now = finite(settings.now, Date.now());
     const rng = typeof settings.random === "function" ? settings.random
@@ -366,12 +571,17 @@ MW.rank = (() => {
       if (!xs || typeof xs === "string" || typeof xs[Symbol.iterator] !== "function") continue;
       for (const item of xs) { const uri=uriOf(item); if(uri) excluded.add(uri); }
     }
-    const groups = new Map(), familiarArtists = new Set(), knownArtistNames = new Set();
+    const groups = new Map(), familiarArtists = new Set(), knownArtistNames = new Set(), strictKnownUris = new Set();
     const artistKey = t => t.artistUri || norm(t.artist) || t.uri;
     for (const t of candidates) {
       if (!t || !trackUri(t.uri)) continue;
-      const record = own(profile.tracks,t.uri) || {};
-      if (!record.banned && (t.liked || record.liked || finite(record.score)>0 || finite(record.plays)>0 || sourceKnown(t))) {
+      const existing = own(profile.tracks,t.uri), record = existing || {};
+      // Remember a known duplicate even if a source also returns it as "new".
+      // A local track record is sufficient evidence of prior interaction.
+      if (strictDiscovery && (t.known===true || Boolean(t.liked) || existing!==undefined || strictKnownSource(t)))
+        strictKnownUris.add(t.uri);
+      if (!record.banned && (t.liked || record.liked || finite(record.score)>0 || finite(record.plays)>0 || sourceKnown(t)
+        || (strictDiscovery && (t.known===true || strictKnownSource(t))))) {
         familiarArtists.add(artistKey(t));
         if (norm(t.artist)) knownArtistNames.add(norm(t.artist));
       }
@@ -383,6 +593,7 @@ MW.rank = (() => {
     // A stable URI order means a seed produces the same result in reverse
     // Liked Songs order, API order, or shuffled source arrival order.
     for (const uri of [...groups.keys()].sort(cmp)) {
+      if (strictDiscovery && strictKnownUris.has(uri)) continue;
       const t = collapse(groups.get(uri)), ts = own(profile.tracks,t.uri) || {};
       const key = artistKey(t);
       const as = own(profile.artists,key) || own(profile.artists,norm(t.artist)) || {};
@@ -394,6 +605,8 @@ MW.rank = (() => {
       const affinity = clamp(finite(as.score),-24,24);
       const familiarArtist = familiarArtists.has(key) || knownArtistNames.has(norm(t.artist)) || affinity !== 0 || !!stamp(as.lastPlayed)
         || source==="artist";
+      // Defence in depth: nothing in this branch may be a known track.
+      if (strictDiscovery && knownTrack) continue;
       const group = knownTrack ? "familiar" : familiarArtist ? "related" : "new";
       const age = stamp(ts.lastPlayed) ? Math.max(0,(now - stamp(ts.lastPlayed))/DAY) : Infinity;
       const artistAge = stamp(as.lastPlayed) ? Math.max(0,(now - stamp(as.lastPlayed))/DAY) : Infinity;
@@ -416,7 +629,11 @@ MW.rank = (() => {
     // exact favorites (~70/30). Fall back only when a bucket is too sparse.
     const sizes={new:0,related:0,familiar:0};
     for(const r of pool) sizes[r.group]++;
-    const newCount=clamp(Math.round(target*discovery), Math.max(0,target-sizes.related-sizes.familiar), Math.min(target,sizes.new));
+    // 100% means new SONGS, not exclusively artists never heard before.
+    // Keep discovery relevant by blending unfamiliar songs of familiar artists
+    // with unfamiliar artists; the strict prefilter makes every slot unknown.
+    const newFraction = strictDiscovery ? .45 : discovery;
+    const newCount=clamp(Math.round(target*newFraction), Math.max(0,target-sizes.related-sizes.familiar), Math.min(target,sizes.new));
     const nearCount=target-newCount;
     const relatedCount=clamp(Math.round(nearCount*.72),Math.max(0,nearCount-sizes.familiar),Math.min(nearCount,sizes.related));
     // Stratified random placement provides a discovery early in the actual
@@ -814,7 +1031,7 @@ MW.ui = (() => {
     .notice{font-size:11px;margin-top:8px;color:#ffe4ae;background:#312a22;border:1px solid #604d32;border-radius:7px;padding:7px 9px}
     .pct{font-size:12px;font-weight:750;font-variant-numeric:tabular-nums;color:#adf2cf;background:#263c34;border-radius:7px;padding:3px 7px}
     input[type=range]{display:block;width:100%;margin:12px 0 4px;accent-color:var(--ice);cursor:pointer}.labels{font-size:11px;gap:6px}
-    .preview-note{font-size:11px;margin-top:5px;line-height:1.35}
+    .preview-note{font-size:11px;margin-top:5px;line-height:1.35}.strict-note{font-size:11px;color:#c5e4d7;background:#25382f;border:1px solid #3c5a4c;border-radius:8px;padding:8px;margin-top:9px;line-height:1.4}
     .list{padding:0;margin:8px 0 0;list-style:none;display:grid;gap:2px}
     .item{display:grid;grid-template-columns:42px minmax(0,1fr) auto;gap:9px;align-items:start;padding:7px 0;border-bottom:1px solid #303746}.item:last-child{border:0;padding-bottom:2px}
     .num{font:11px/1.7 ui-monospace,monospace;color:#acb5c9;font-variant-numeric:tabular-nums}.name{font-size:13px;font-weight:650;line-height:1.3}
@@ -905,12 +1122,19 @@ MW.ui = (() => {
     const tuning=el("section","card"),tt=el("div","split"),lab=el("label",null,"Discovery level"),pct=el("span","pct");
     const slider=el("input");slider.id="mw-discovery";slider.type="range";slider.min="0";slider.max="100";slider.step="5";lab.htmlFor=slider.id;tt.append(lab,pct);
     let dragging=false;
-    const paint=()=>{const value=slider.value+"%";set(pct,value);slider.setAttribute("aria-valuetext",value+" discovery");};
+    const strictNote=el("p","strict-note","Strict discovery excludes saved or known library tracks from new recommendations. If the full library cannot be verified, no new tracks are added. Tracks already in your Spotify queue stay, including tracks added before this change.");
+    strictNote.setAttribute("role","status");strictNote.hidden=true;
+    const paint=()=>{
+      const strict=Number(slider.value)===100,value=slider.value+"%";
+      set(pct,strict?"100% · Strict discovery":value);
+      slider.setAttribute("aria-valuetext",strict?"100% strict discovery":value+" discovery");
+      strictNote.hidden=!strict;
+    };
     slider.addEventListener("input",()=>{dragging=true;paint();});
     slider.addEventListener("change",()=>{dragging=false;const val=Number(slider.value)/100;state.discovery=cap(val);paint();invoke("setDiscovery",state.discovery);});
     slider.addEventListener("blur",()=>{dragging=false;});
-    const labels=el("div","labels");labels.append(el("span",null,"More familiar"),el("span",null,"More discoveries"));
-    tuning.append(tt,slider,labels);column.append(tuning);
+    const labels=el("div","labels");labels.append(el("span",null,"More familiar"),el("span",null,"100%: Strict discovery"));
+    tuning.append(tt,slider,labels,strictNote);column.append(tuning);
     const nextBlock=el("section","card"),nextHeader=el("h3",null,"Recommended next"),list=el("ul","list"),empty=el("p","empty","No picks yet. Select Refresh picks.");
     nextBlock.append(nextHeader,el("p","preview-note","Recommendation preview, not the playback order. Existing tracks in your Spotify queue may play first."),list,empty);grid.append(nextBlock);
     const prefs=el("details","pref"),count=el("span","tiny"),sum=el("summary",null,"How recommendations work"),actionsReset=el("div","controls"),confirmRow=el("div","tools");
@@ -919,7 +1143,7 @@ MW.ui = (() => {
     const yes=btn("Yes, reset","small tint",()=>{confirmRow.hidden=true;reset.hidden=false;invoke("reset");reset.focus();});
     confirmRow.append(el("span",null,"Clear all Wave ratings and history?"),cancel,yes);confirmRow.hidden=true;
     actionsReset.append(reset,count);
-    prefs.append(sum,el("p",null,"Your likes, completed listens and skips shape your picks. A higher discovery level favors less familiar artists without guaranteeing a fixed percentage of new tracks."),el("p",null,"Wave feedback is stored locally on this computer. It does not add or remove tracks from your Spotify library."),actionsReset,confirmRow);body.append(prefs);
+    prefs.append(sum,el("p",null,"Your likes, completed listens and skips shape your picks. Below 100%, discovery changes the balance of familiar tracks and new artists. At 100%, strict discovery excludes saved or known library tracks from new recommendations."),el("p",null,"Wave feedback is stored locally on this computer. It does not add or remove tracks from your Spotify library."),actionsReset,confirmRow);body.append(prefs);
     view={desk,tag,play,next,refresh,status,title,artist,album,nowArt,reason,up,down,ban,pct,slider,paint,isDragging:()=>dragging,list,empty,count,hint,repeatWarning};lastQueue="";render();
   }
   function syncLaunchers(){
@@ -985,6 +1209,7 @@ MW.ui = (() => {
   return {mount,show,update,destroy};
 })();
 
+
 // MyWave controller — only active after an explicit start.
 MW.app = (() => {
   const KEY = "mywave:settings:v1";
@@ -998,6 +1223,7 @@ MW.app = (() => {
   let upcoming = [], pending = new Map(), lastCurrent = "";
   let busy = null, lastFill = 0, autoTimer = null;
   const settings = () => ({discovery});
+  const shownPending = () => Array.from(pending.values()).filter(x=>discovery<.999 || x.strictGeneration===generation).map(x=>x.track);
   function current() { try { return MW.queue.current(); } catch (_) { return null; } }
   function status() {
     const cur = current();
@@ -1027,22 +1253,22 @@ MW.app = (() => {
   }
   async function fill(mode) {
     if (busy) return busy;
-    const token = generation;
+    const token = generation, cfg = settings();
     lastFill=Date.now(); loading = true; error = ""; message = "Finding tracks for your taste…"; status();
     const work = (async () => {
       try {
         const profile = MW.feedback.get();
-        const candidates = await MW.sources.collect(profile, settings());
+        const candidates = await MW.sources.collect(profile, cfg);
         if(token !== generation) return false;
         syncPending();
-        const ranked = MW.rank(candidates, profile, settings(), getExcluded(), 15);
+        const ranked = MW.rank(candidates, profile, cfg, getExcluded(), 15);
         if (!ranked.length) {
-          upcoming = Array.from(pending.values(), x=>x.track);
-          message = "No fresh tracks found. Try another playlist, save some tracks, or start a Spotify radio.";
+          upcoming = shownPending();
+          message = cfg.discovery >= .999 ? (MW.sources.strictStatus || "No verified new tracks found. Strict discovery will not fall back to saved tracks.") : "No fresh tracks found. Try another playlist or start a Spotify radio.";
           if (mode==="start") active = false;
           return false;
         }
-        upcoming = [...Array.from(pending.values(), x=>x.track), ...ranked];
+        upcoming = [...shownPending(), ...ranked];
         if (mode==="preview") {
           message = "Recommendations ready. Select Start Wave to add them to Spotify.";
           return true;
@@ -1054,10 +1280,10 @@ MW.app = (() => {
         const n = await (mode==="start" ? MW.queue.start(add) : MW.queue.enqueue(add));
         if(token!==generation) return false;
         const accepted = MW.queue.lastAdded && Array.isArray(MW.queue.lastAdded) ? new Set(MW.queue.lastAdded) : null;
-        for (const row of accepted? add.filter(x=>accepted.has(x.uri)) : add.slice(0,Math.max(0,Number(n)||0))) pending.set(row.uri,{track:row,at:Date.now()});
+        for (const row of accepted? add.filter(x=>accepted.has(x.uri)) : add.slice(0,Math.max(0,Number(n)||0))) pending.set(row.uri,{track:row,at:Date.now(),strictGeneration:cfg.discovery>=.999?token:null});
         const cur = current();
         if(cur) pending.delete(cur.uri);
-        upcoming = [...Array.from(pending.values(), x=>x.track), ...ranked.filter(x=>!pending.has(x.uri)&&x.uri!==cur?.uri)];
+        upcoming = [...shownPending(), ...ranked.filter(x=>!pending.has(x.uri)&&x.uri!==cur?.uri)];
         lastFill=Date.now();
         if (!n && mode==="start") {
           active=false; message="Spotify did not accept new tracks. Check your connection and try again."; return false;
@@ -1084,7 +1310,7 @@ MW.app = (() => {
   function auto() {
     if(!active || loading) { status(); return; }
     syncPending(); status();
-    if(pending.size<=2 && Date.now()-lastFill>=20000) void fill("refill");
+    if(pending.size<=2 && Date.now()-lastFill>=(discovery>=.999?90000:20000)) void fill("refill");
   }
   async function start() {
     if(active || loading) return; if(busy){ message="Finishing the previous request. Try again in a few seconds.";status();return; }
@@ -1102,6 +1328,7 @@ MW.app = (() => {
   }
   async function refresh() {
     if(loading || busy) return;
+    if(discovery>=.999) MW.sources.invalidateStrict?.();
     if(active) await fill("refill"); else await fill("preview");
   }
   async function next() {
@@ -1118,8 +1345,22 @@ MW.app = (() => {
   }
   function setDiscovery(value) {
     const n=Number(value); if(!Number.isFinite(n)) return;
+    const old = discovery;
     discovery=Math.max(0,Math.min(1,n));
     try { localStorage.setItem(KEY, JSON.stringify({discovery})); } catch (_) {}
+    if ((old>=.999)!==(discovery>=.999)) {
+      const token=++generation;
+      const previous=busy;
+      loading=false; upcoming=[]; error="";
+      message=discovery>=.999
+        ? "Strict discovery enabled. Previously queued Spotify tracks remain; new recommendations exclude verified library tracks."
+        : "Discovery preference updated.";
+      status();
+      Promise.resolve(previous).catch(()=>{}).then(()=>{
+        if(token===generation && !busy) void fill(active?"refill":"preview");
+      });
+      return;
+    }
     status();
   }
   function reset() {

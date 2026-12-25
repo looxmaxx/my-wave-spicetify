@@ -13,6 +13,13 @@ MW.rank = (() => {
     return finite(v);
   };
   const sourceKnown = t => /^(liked|saved|library|top|recent|history|current)(?:$|[-_ :])/.test(norm(t.source));
+  // Discovery-only mode treats any saved, listened, or user-queued source
+  // as known. A recommendation mix has its own explicit, distinct source tag.
+  const strictKnownSource = t => {
+    const tag=norm(t.source).replace(/[ _:\-]+/g,"-");
+    if(tag==="playlist-discovery") return false;
+    return sourceKnown(t) || /^(context|queue|queued|playlist|user-playlist|userplaylist|own-playlist|ownplaylist|local-playlist|personal-playlist|collection|recently-played)(?:$|-)/.test(tag);
+  };
   const uriOf = item => typeof item === "string" ? item : item && item.uri;
   // FNV-1a seed hash and Mulberry32: reproducible tests and optional seeded sessions.
   // In normal use each batch starts with fresh ambient randomness.
@@ -70,6 +77,7 @@ MW.rank = (() => {
     if (!limit) return [];
     profile = profile || {}; settings = settings || {};
     const discovery = clamp(finite(settings.discovery, .30), 0, 1);
+    const strictDiscovery = discovery >= .999;
     const temperature = clamp(finite(settings.temperature,.95), .35, 3);
     const now = finite(settings.now, Date.now());
     const rng = typeof settings.random === "function" ? settings.random
@@ -82,12 +90,17 @@ MW.rank = (() => {
       if (!xs || typeof xs === "string" || typeof xs[Symbol.iterator] !== "function") continue;
       for (const item of xs) { const uri=uriOf(item); if(uri) excluded.add(uri); }
     }
-    const groups = new Map(), familiarArtists = new Set(), knownArtistNames = new Set();
+    const groups = new Map(), familiarArtists = new Set(), knownArtistNames = new Set(), strictKnownUris = new Set();
     const artistKey = t => t.artistUri || norm(t.artist) || t.uri;
     for (const t of candidates) {
       if (!t || !trackUri(t.uri)) continue;
-      const record = own(profile.tracks,t.uri) || {};
-      if (!record.banned && (t.liked || record.liked || finite(record.score)>0 || finite(record.plays)>0 || sourceKnown(t))) {
+      const existing = own(profile.tracks,t.uri), record = existing || {};
+      // Remember a known duplicate even if a source also returns it as "new".
+      // A local track record is sufficient evidence of prior interaction.
+      if (strictDiscovery && (t.known===true || Boolean(t.liked) || existing!==undefined || strictKnownSource(t)))
+        strictKnownUris.add(t.uri);
+      if (!record.banned && (t.liked || record.liked || finite(record.score)>0 || finite(record.plays)>0 || sourceKnown(t)
+        || (strictDiscovery && (t.known===true || strictKnownSource(t))))) {
         familiarArtists.add(artistKey(t));
         if (norm(t.artist)) knownArtistNames.add(norm(t.artist));
       }
@@ -99,6 +112,7 @@ MW.rank = (() => {
     // A stable URI order means a seed produces the same result in reverse
     // Liked Songs order, API order, or shuffled source arrival order.
     for (const uri of [...groups.keys()].sort(cmp)) {
+      if (strictDiscovery && strictKnownUris.has(uri)) continue;
       const t = collapse(groups.get(uri)), ts = own(profile.tracks,t.uri) || {};
       const key = artistKey(t);
       const as = own(profile.artists,key) || own(profile.artists,norm(t.artist)) || {};
@@ -110,6 +124,8 @@ MW.rank = (() => {
       const affinity = clamp(finite(as.score),-24,24);
       const familiarArtist = familiarArtists.has(key) || knownArtistNames.has(norm(t.artist)) || affinity !== 0 || !!stamp(as.lastPlayed)
         || source==="artist";
+      // Defence in depth: nothing in this branch may be a known track.
+      if (strictDiscovery && knownTrack) continue;
       const group = knownTrack ? "familiar" : familiarArtist ? "related" : "new";
       const age = stamp(ts.lastPlayed) ? Math.max(0,(now - stamp(ts.lastPlayed))/DAY) : Infinity;
       const artistAge = stamp(as.lastPlayed) ? Math.max(0,(now - stamp(as.lastPlayed))/DAY) : Infinity;
@@ -132,7 +148,11 @@ MW.rank = (() => {
     // exact favorites (~70/30). Fall back only when a bucket is too sparse.
     const sizes={new:0,related:0,familiar:0};
     for(const r of pool) sizes[r.group]++;
-    const newCount=clamp(Math.round(target*discovery), Math.max(0,target-sizes.related-sizes.familiar), Math.min(target,sizes.new));
+    // 100% means new SONGS, not exclusively artists never heard before.
+    // Keep discovery relevant by blending unfamiliar songs of familiar artists
+    // with unfamiliar artists; the strict prefilter makes every slot unknown.
+    const newFraction = strictDiscovery ? .45 : discovery;
+    const newCount=clamp(Math.round(target*newFraction), Math.max(0,target-sizes.related-sizes.familiar), Math.min(target,sizes.new));
     const nearCount=target-newCount;
     const relatedCount=clamp(Math.round(nearCount*.72),Math.max(0,nearCount-sizes.familiar),Math.min(nearCount,sizes.related));
     // Stratified random placement provides a discovery early in the actual

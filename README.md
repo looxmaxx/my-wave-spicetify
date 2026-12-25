@@ -30,7 +30,7 @@ Restart Spotify if needed.
 
 Click the waveform icon in Spotify's top bar, or choose **My Wave** from the profile menu. Choose **Start Wave** to add recommendations to the prioritized queue. Adjust Discovery and use More like this / Less like this / Never recommend to improve suggestions. The list displays recommended tracks, not necessarily the complete native playback order. Spotify's existing manual entries are preserved. Turn off repeat-one to allow normal automatic advancement.
 
-The algorithm adapts to the available candidate pool; the discovery slider is a preference, not a guaranteed fraction. Recent, excluded and already queued tracks will not be deliberately repeated. If the available pool is exhausted, My Wave waits for more candidates.
+The algorithm adapts to the available candidate pool. Below 100%, Discovery is a preference, not a guaranteed fraction. At 100%, Strict Discovery verifies the accessible Spotify library and saved playlists, excludes known tracks, and adds nothing when the library cannot be completely verified. It does not silently fall back to familiar songs. Previously queued Spotify tracks are preserved, so they may still play first. Recent, excluded and already queued tracks are not deliberately repeated. If the available pool is exhausted, My Wave waits for fresh candidates.
 
 ## Privacy and compatibility
 

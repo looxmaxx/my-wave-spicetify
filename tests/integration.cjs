@@ -110,6 +110,16 @@ async function test(name,fn){await fn();passed++;console.log('PASS '+name)}
   assert.ok(baseline>=trials*.25&&baseline<=trials*.75,'equal signals should have roughly balanced chances');
   assert.ok(weighted>baseline+trials*.15,'positive feedback should improve selection frequency');
  });
+ await test('100% Discovery rejects every familiar track, even duplicate source variants, without backfilling',()=>{
+   const {mw}=rig(), p=prof();
+   p.tracks[uri(701)]={};p.tracks[uri(702)]={score:1,plays:2};
+   p.recent=[uri(703)];
+   const familiar=[track(704,{liked:true}),track(705,{known:true}),track(706,{source:'liked'}),track(707,{source:'saved'}),track(708,{source:'library'}),track(709,{source:'top'}),track(710,{source:'recent'}),track(711,{source:'history'}),track(712,{source:'context'}),track(713,{source:'current'}),track(714,{source:'queue'}),track(715,{source:'user-playlist'}),track(716,{source:'playlist'}),track(717,{source:'own-playlist'}),track(718,{source:'liked'}),track(718,{source:'discovery'})];
+   const pool=[track(700),track(701),track(702),track(703),...familiar,track(720,{source:'artist'}),track(721,{source:'discovery'})];
+   const out=mw.rank(pool,p,{discovery:1,seed:'strict-regression'},new Set([uri(700)]),50);
+   assert.deepEqual(Array.from(out,x=>x.uri).sort(),[uri(720),uri(721)]);
+   assert.equal(mw.rank(familiar,p,{discovery:1,seed:'strict-empty'},[],40).length,0);
+ });
  await test('rank explanations and bundled interface strings are in English',()=>{
   const {mw}=rig();const p=prof();p.tracks[uri(402)]={score:2,plays:2};p.artists[artistURI(403)]={score:5};
   const c=[track(401,{liked:true}),track(402),track(403),track(404,{source:'history'}),track(405,{source:'queue'}),track(406,{source:'playlist'}),track(407)];
@@ -127,6 +137,59 @@ async function test(name,fn){await fn();passed++;console.log('PASS '+name)}
  });
  await test('offline fixture candidate collection has a real fallback, metadata requests only',async()=>{
   const {mw,violations}=rig(), c=await mw.sources.collect(prof(),{discovery:.3});assert.ok(Array.isArray(c));assert.ok(c.length>0,'must at least use current/queue fixture');assert.ok(c.every(x=>/^spotify:track:[A-Za-z0-9]{22}$/.test(x.uri)));assert.deepEqual(violations,[]);
+ });
+ await test('100% Discovery indexes every page of saved tracks and nested playlist membership',async()=>{
+   const {mw,Spicetify,violations}=rig();const seen=[], lp='spotify:playlist:'+fixtureID(801), qp='spotify:playlist:'+fixtureID(802);
+   const likes=Array.from({length:187},(_,i)=>raw(1000+i));
+   const playlist=Array.from({length:231},(_,i)=>raw(2000+i));
+   const nested=Array.from({length:109},(_,i)=>raw(3000+i));
+   // An unavailable playlist track can still be a known member when it appears
+   // without rich metadata and reappears as a playable candidate in catalog search.
+   playlist[220]={uri:uri(2220),is_playable:false};
+   const candidateIds=[1109,1186,2001,2220,3108,9991,9992];
+   function page(rows,o){
+     const offset=Number(o?.offset)||0,limit=Math.min(50,Number(o?.limit)||50);
+     return {items:rows.slice(offset,offset+limit),offset,limit,total:rows.length,totalCount:rows.length,totalLength:rows.length};
+   }
+   Spicetify.Platform.LibraryAPI.getTracks=async o=>{seen.push(['liked',o?.offset||0]);return page(likes,o)};
+   const roots=[{uri:lp,type:'playlist',name:'Fixture playlist'},{type:'folder',items:[{uri:qp,type:'playlist',name:'Nested fixture'}]}];
+   Spicetify.Platform.RootlistAPI={getContents:async o=>{seen.push(['roots',o?.offset||0]);return page(roots,o);}};
+   Spicetify.Platform.PlaylistAPI.getContents=async (u,o)=>{seen.push([u,o?.offset||0]);return page(u===lp?playlist:u===qp?nested:[],o)};
+   const get=Spicetify.CosmosAsync.get;Spicetify.CosmosAsync.get=async u=>String(u).includes('/search')?{tracks:{items:candidateIds.map(raw),total:candidateIds.length}}:get(u);
+   const out=await mw.sources.collect(prof(),{discovery:1});
+   const actual=Array.from(out,x=>x.uri);
+   for(const id of candidateIds.slice(0,5))assert.ok(!actual.includes(uri(id)),'Known exact track appeared: '+id);
+   for(const id of candidateIds.slice(5))assert.ok(actual.includes(uri(id)),'Unheard candidate lost: '+id);
+   assert.ok(seen.some(([k,o])=>k==='liked'&&o>0),'must scan beyond initial liked tracks');
+   assert.ok(seen.some(([k,o])=>k===lp&&o>0),'must scan beyond initial playlist page');
+   assert.ok(seen.some(([k,o])=>k===qp&&o>0),'must traverse nested folder and page its playlist');
+   assert.ok(mw.sources.strictStatus===null||mw.sources.strictStatus==='', 'successful full verification must have no error status');
+   assert.deepEqual(violations,[]);
+ });
+ await test('100% Discovery fails closed if any playlist membership cannot be verified',async()=>{
+   const {mw,Spicetify}=rig(), lp='spotify:playlist:'+fixtureID(811);
+   const available={items:[raw(900)],total:1,totalCount:1,offset:0};
+   Spicetify.Platform.LibraryAPI.getTracks=async()=>available;
+   Spicetify.Platform.RootlistAPI={getContents:async()=>({items:[{uri:lp,type:'playlist',name:'Fixture private playlist'}],total:1,totalCount:1,offset:0})};
+   const deny=async()=>{throw Object.assign(new Error('Forbidden'),{status:403});};
+   Spicetify.Platform.PlaylistAPI.getContents=deny;
+   const get=Spicetify.CosmosAsync.get;Spicetify.CosmosAsync.get=async u=>String(u).includes('/playlists/')?deny():get(u);
+   const out=await mw.sources.collect(prof(),{discovery:1});
+   assert.equal(out.length,0,'never return unverifiable tracks if any list cannot be checked');
+   assert.equal(typeof mw.sources.strictStatus,'string');assert.ok(mw.sources.strictStatus.length>0);
+   assert.ok(/[A-Za-z]/.test(mw.sources.strictStatus)&&!/\p{Script=Cyrillic}/u.test(mw.sources.strictStatus),'explain the failure in English');
+ });
+ await test('100% Discovery does not accept a repeated/truncated page as a complete known-track index',async()=>{
+   const {mw,Spicetify}=rig();const repeated=Array.from({length:50},(_,i)=>raw(8000+i));
+   Spicetify.Platform.LibraryAPI.getTracks=async o=>({items:repeated,offset:0,limit:50,total:400,totalCount:400});
+   Spicetify.Platform.RootlistAPI={getContents:async()=>({items:[],total:0,offset:0})};
+   const get=Spicetify.CosmosAsync.get;Spicetify.CosmosAsync.get=async u=>{
+     if(String(u).includes('/me/tracks'))throw Object.assign(new Error('Forbidden'),{status:403});
+     return get(u);
+   };
+   const out=await mw.sources.collect(prof(),{discovery:1});
+   assert.equal(out.length,0);
+   assert.ok(mw.sources.strictStatus,'incomplete coverage must have an explanatory status');
  });
  await test('feedback votes persist locally; banned tracks cannot be recommended; reset clears preference',()=>{
   const {mw,store,violations}=rig(), t=track(31);mw.feedback.load();mw.feedback.vote(t,'like');mw.feedback.save();
@@ -161,6 +224,31 @@ async function test(name,fn){await fn();passed++;console.log('PASS '+name)}
   Spicetify.Player.data.item={uri:'spotify:ad:fixture'};await assert.rejects(mw.queue.next());
   Spicetify.Player.data.item=item(1);Spicetify.Player.data.restrictions={canSkipNext:false};await assert.rejects(mw.queue.next());
   assert.ok(!calls.some(x=>x[0]==='next'));
+ });
+ await test('crossing into strict discovery during an in-flight regular fill discards the stale result',async()=>{
+   const {mw,ctx,calls}=rig(), requests=[], states=[];
+   let completeOld;
+   const oldJob=new Promise(resolve=>{completeOld=resolve;});
+   const normalize=mw.sources.normalize;
+   mw.sources={normalize,strictStatus:null,collect:async(_p,cfg)=>{
+     requests.push(cfg.discovery);
+     return cfg.discovery>=.999?[track(9999,{source:'discovery'})]:oldJob;
+   }};
+   mw.ui={mount(){},update:s=>states.push(s),destroy(){}};
+   new vm.Script(fs.readFileSync(path.join(root,'src','main.js'),'utf8'),{filename:'main.js'}).runInContext(ctx);
+   const first=mw.app.start();
+   assert.ok(requests.length===1&&requests[0]<.999);
+   mw.app.setDiscovery(1);
+   completeOld([track(9998,{source:'liked',liked:true})]);
+   await first;
+   // Let the generation-change continuation and serialized queue operation finish.
+   await new Promise(resolve=>setImmediate(resolve));
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.deepEqual(requests,[.3,1]);
+   assert.ok(!calls.some(x=>x[0]==='add'&&x[1]===uri(9998)),'cancelled pre-strict batch leaked into the queue');
+   assert.ok(calls.some(x=>x[0]==='add'&&x[1]===uri(9999)),'fresh strict batch was not queued');
+   assert.ok(states.at(-1).upcoming.every(x=>x.uri!==uri(9998)),'stale recommendation still shown in strict preview');
+   mw.app.destroy();
  });
  await test('finished script loads from actual bundle, attaches controls but never plays on startup; cleanup removes listeners',()=>{
   const bundle=fs.readFileSync(path.join(root,'my-wave.js'),'utf8');

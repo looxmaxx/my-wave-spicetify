@@ -66,7 +66,8 @@ test("balanced default mix: 30% new artists and mostly unheard tracks; first 5 c
   assert.ok(r.slice(0,5).some(t=>t.source==="discovery"));
   assert.ok(r.slice(0,5).some(t=>t.source==="artist"));
  }
- const r=MW.rank(candidates,{},s(1),[],10);assert.ok(r.every(t=>t.source==="discovery"));
+ const r=MW.rank(candidates,{},s(1),[],10);assert.ok(r.every(t=>t.source!=="liked"));
+ assert.ok(r.some(t=>t.source==="artist")); assert.ok(r.some(t=>t.source==="discovery"));
  const f=MW.rank(candidates,{},s(0),[],10);assert.ok(f.every(t=>t.source!=="discovery"));
 });
 test("avoids two recent artists while alternatives exist in the category",()=>{
@@ -96,4 +97,24 @@ test("discovery mode respects capacity and never loops recent songs even with sm
  assert.equal(MW.rank([tr(1),tr(2)],{recent:[id(1),id(2)]},s(0),[],10).length,0);
  const r=MW.rank([tr(1,"New",{source:"playlist-discovery"})],{},s(),[],10);
  assert.equal(r[0].reason,"New artist from your Spotify mix");
+});
+
+test("100% discovery rejects all known evidence, even a deceptively new duplicate, and never backfills",()=>{
+ const banned=tr(1), liked=tr(2,undefined,{liked:true,source:"discovery"}), known=tr(3,undefined,{known:true});
+ const knownTags=["liked","saved","top","history","recent","current","context","queue","library","user-playlist","playlist","own-playlist","collection","recently-played"];
+ const knownSources=knownTags.map((source,i)=>tr(10+i,undefined,{source}));
+ const duplicate=tr(70,"Hidden Favorite",{source:"discovery"}), otherVariant={...duplicate,source:"user-playlist"};
+ const emptyRecord=tr(71), heard=tr(72), feedback=tr(73), disliked=tr(74), queued=tr(75), recent=tr(76);
+ const newRelated=tr(90,"Familiar Artist",{source:"artist"});
+ const newArtist=tr(91,"New",{source:"playlist-discovery"});
+ const candidates=[banned,liked,known,...knownSources,duplicate,otherVariant,emptyRecord,heard,feedback,disliked,queued,recent,newRelated,newArtist];
+ const p={recent:[recent.uri],tracks:{[banned.uri]:{banned:true},[emptyRecord.uri]:{},[heard.uri]:{plays:3},[feedback.uri]:{vote:1},[disliked.uri]:{skips:1}}};
+ for(const d of [1,.999]){
+  for(let seed=0;seed<32;seed++){
+   const r=MW.rank(candidates,p,s(d,seed),[queued.uri],25);
+   assert.deepEqual(order(r).sort(),[newRelated.uri,newArtist.uri].sort());
+   assert.deepEqual(order(r),order(MW.rank(candidates.slice().reverse(),p,s(d,seed),[queued.uri],25)));
+  }
+  assert.deepEqual(MW.rank(candidates.filter(x=>x!==newRelated&&x!==newArtist),p,s(d),[queued.uri],25),[]);
+ }
 });

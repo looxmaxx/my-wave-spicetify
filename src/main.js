@@ -11,6 +11,7 @@ MW.app = (() => {
   let upcoming = [], pending = new Map(), lastCurrent = "";
   let busy = null, lastFill = 0, autoTimer = null;
   const settings = () => ({discovery});
+  const shownPending = () => Array.from(pending.values()).filter(x=>discovery<.999 || x.strictGeneration===generation).map(x=>x.track);
   function current() { try { return MW.queue.current(); } catch (_) { return null; } }
   function status() {
     const cur = current();
@@ -40,22 +41,22 @@ MW.app = (() => {
   }
   async function fill(mode) {
     if (busy) return busy;
-    const token = generation;
+    const token = generation, cfg = settings();
     lastFill=Date.now(); loading = true; error = ""; message = "Finding tracks for your taste…"; status();
     const work = (async () => {
       try {
         const profile = MW.feedback.get();
-        const candidates = await MW.sources.collect(profile, settings());
+        const candidates = await MW.sources.collect(profile, cfg);
         if(token !== generation) return false;
         syncPending();
-        const ranked = MW.rank(candidates, profile, settings(), getExcluded(), 15);
+        const ranked = MW.rank(candidates, profile, cfg, getExcluded(), 15);
         if (!ranked.length) {
-          upcoming = Array.from(pending.values(), x=>x.track);
-          message = "No fresh tracks found. Try another playlist, save some tracks, or start a Spotify radio.";
+          upcoming = shownPending();
+          message = cfg.discovery >= .999 ? (MW.sources.strictStatus || "No verified new tracks found. Strict discovery will not fall back to saved tracks.") : "No fresh tracks found. Try another playlist or start a Spotify radio.";
           if (mode==="start") active = false;
           return false;
         }
-        upcoming = [...Array.from(pending.values(), x=>x.track), ...ranked];
+        upcoming = [...shownPending(), ...ranked];
         if (mode==="preview") {
           message = "Recommendations ready. Select Start Wave to add them to Spotify.";
           return true;
@@ -67,10 +68,10 @@ MW.app = (() => {
         const n = await (mode==="start" ? MW.queue.start(add) : MW.queue.enqueue(add));
         if(token!==generation) return false;
         const accepted = MW.queue.lastAdded && Array.isArray(MW.queue.lastAdded) ? new Set(MW.queue.lastAdded) : null;
-        for (const row of accepted? add.filter(x=>accepted.has(x.uri)) : add.slice(0,Math.max(0,Number(n)||0))) pending.set(row.uri,{track:row,at:Date.now()});
+        for (const row of accepted? add.filter(x=>accepted.has(x.uri)) : add.slice(0,Math.max(0,Number(n)||0))) pending.set(row.uri,{track:row,at:Date.now(),strictGeneration:cfg.discovery>=.999?token:null});
         const cur = current();
         if(cur) pending.delete(cur.uri);
-        upcoming = [...Array.from(pending.values(), x=>x.track), ...ranked.filter(x=>!pending.has(x.uri)&&x.uri!==cur?.uri)];
+        upcoming = [...shownPending(), ...ranked.filter(x=>!pending.has(x.uri)&&x.uri!==cur?.uri)];
         lastFill=Date.now();
         if (!n && mode==="start") {
           active=false; message="Spotify did not accept new tracks. Check your connection and try again."; return false;
@@ -97,7 +98,7 @@ MW.app = (() => {
   function auto() {
     if(!active || loading) { status(); return; }
     syncPending(); status();
-    if(pending.size<=2 && Date.now()-lastFill>=20000) void fill("refill");
+    if(pending.size<=2 && Date.now()-lastFill>=(discovery>=.999?90000:20000)) void fill("refill");
   }
   async function start() {
     if(active || loading) return; if(busy){ message="Finishing the previous request. Try again in a few seconds.";status();return; }
@@ -115,6 +116,7 @@ MW.app = (() => {
   }
   async function refresh() {
     if(loading || busy) return;
+    if(discovery>=.999) MW.sources.invalidateStrict?.();
     if(active) await fill("refill"); else await fill("preview");
   }
   async function next() {
@@ -131,8 +133,22 @@ MW.app = (() => {
   }
   function setDiscovery(value) {
     const n=Number(value); if(!Number.isFinite(n)) return;
+    const old = discovery;
     discovery=Math.max(0,Math.min(1,n));
     try { localStorage.setItem(KEY, JSON.stringify({discovery})); } catch (_) {}
+    if ((old>=.999)!==(discovery>=.999)) {
+      const token=++generation;
+      const previous=busy;
+      loading=false; upcoming=[]; error="";
+      message=discovery>=.999
+        ? "Strict discovery enabled. Previously queued Spotify tracks remain; new recommendations exclude verified library tracks."
+        : "Discovery preference updated.";
+      status();
+      Promise.resolve(previous).catch(()=>{}).then(()=>{
+        if(token===generation && !busy) void fill(active?"refill":"preview");
+      });
+      return;
+    }
     status();
   }
   function reset() {

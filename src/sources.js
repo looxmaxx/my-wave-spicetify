@@ -7,6 +7,7 @@ MW.sources = (() => {
   const MINUTE = 60000;
   const mem = new Map(), jobs = new Map(), discoveries = new Map();
   let cooldownUntil = 0, seedRound=0, nextRotation=0, scope=null, generation=0;
+  let strictCache=null, strictJob=null, strictStatus=null, strictRevision=0, strictRetry=0;
   const arr = a => Array.isArray(a) ? a : [];
   const txt = (...v) => {
     const s = v.find(x => typeof x === "string" && x.trim());
@@ -56,6 +57,7 @@ MW.sources = (() => {
     if(current===scope) return;
     scope=current; generation++; mem.clear(); jobs.clear(); discoveries.clear();
     cooldownUntil=seedRound=nextRotation=0;
+    invalidateStrict();
   }
   // Кэш только в RAM. Не повторяем автоматически запрос после ошибки / таймаута.
   function cached(key, ttl, task, api=false) {
@@ -117,6 +119,187 @@ MW.sources = (() => {
       .map(a=>asArtist(txt(a?.uri,a?.data?.uri,a?.artist?.uri,a?.data?._uri)))
       .filter(Boolean).slice(0,12);
   }
+
+  // Strict mode: check every accessible saved track and every playlist in the
+  // complete native library tree. Never silently treat a failed scan as empty.
+  const WRONG_URI=/^spotify:(?:episode|show|chapter|audiobook|local|ad|video|clip|artist|album|collection):/;
+  const playlistURI=u=>{
+    const m=typeof u==="string" && u.match(/^spotify:(?:user:[^:]+:)?playlist:([A-Za-z0-9]{22})$/);
+    return m ? "spotify:playlist:"+m[1] : "";
+  };
+  const fingerprint=t=>{
+    const norm=s=>typeof s==="string"?s.normalize("NFKC").toLowerCase().trim().replace(/\s+/g," "):"";
+    const n=norm(t?.name), a=norm(t?.artist);
+    return n && a ? a+"\u0000"+n : "";
+  };
+  function markKnown(raw,uriSet,keySet,verify=false) {
+    const t=unpack(raw);
+    let valid=false, other=false;
+    const add=u=>{
+      if(typeof u!=="string")return;
+      if(TRACK.test(u)){uriSet.add(u);valid=true;}
+      else if(WRONG_URI.test(u))other=true;
+    };
+    add(t.uri);add(t._uri);add(raw?.uri);add(raw?.track?.uri);
+    add(t.linked_from?.uri);add(t.linkedFrom?.uri);
+    if((t.type==="track" || raw?.track===t) && /^[A-Za-z0-9]{22}$/.test(t.id || ""))add("spotify:track:"+t.id);
+    // Membership has to include unavailable tracks too. Normalize a copy only to
+    // obtain a title/artist fingerprint without using playability as a filter.
+    if(valid && keySet){
+      const aa=arr(t.artists?.items ?? t.artists).map(a=>a?.data ?? a);
+      const key=fingerprint({name:txt(t.name,t.metadata?.title,t.title),
+        artist:txt(artistName(aa[0]),artistName(t.artist),t.metadata?.artist_name)});
+      if(key)keySet.add(key);
+    }
+    return valid || other || t.isLocal===true || t.is_local===true || !verify;
+  }
+  const PAGE=200, REST_PAGE=50, MAX_PAGES=350, MAX_ROWS=70000, MAX_PLAYLISTS=200, STRICT_MS=45000;
+  const totalOf=r=>{
+    const ns=[r?.total,r?.totalLength,r?.totalCount,r?.unfilteredTotalLength]
+      .filter(n=>Number.isInteger(n)&&n>=0);
+    return ns.length?Math.max(...ns):null;
+  };
+  const containerOf=r=>Array.isArray(r)?{items:r}:Array.isArray(r?.items)?r:
+    Array.isArray(r?.tracks?.items)?r.tracks:Array.isArray(r?.data?.items)?r.data:null;
+  function invalidateStrict(){
+    strictRevision++;strictCache=null;strictJob=null;strictStatus=null;strictRetry=0;
+  }
+  async function strictIndex(S,gen,rev) {
+    const uriSet=new Set(), keySet=new Set(), playlists=new Set();
+    let requests=0, rows=0, folderRows=0;
+    let failure="";
+    const deadline=Date.now()+60000;
+    const check=()=>{
+      if(failure)throw new Error(failure);
+      if(gen!==generation || rev!==strictRevision || scopeOf(S)!==scope)
+        throw new Error("Library changed during the scan. Please try again.");
+      if(Date.now()>deadline || requests>=MAX_PAGES || rows>MAX_ROWS)
+        throw new Error("The library is too large for the safe scan limit. Strict discovery is paused.");
+    };
+    const request=async(fn,label)=>{
+      check();requests++;
+      let timer;
+      try{
+        const value=await Promise.race([Promise.resolve().then(fn),
+          new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error("timeout")),3500);})]);
+        if(value?.error || value?.errors?.length || !value)throw new Error("invalid");
+        return value;
+      }catch{
+        throw new Error("Could not completely read "+label+" from Spotify. Strict discovery is paused.");
+      }finally{clearTimeout(timer);}
+    };
+    const pageKey=page=>page.map(x=>txt(x?.uid,x?.rowId,unpack(x).uri,x?.uri,x?.type)).join("|");
+    async function pages(fetch,label,visit,{limit=PAGE,wholeRoot=false}={}){
+      let offset=0, expected=null;
+      const seen=new Set();
+      while(true){
+        const r=await request(()=>fetch(offset,limit),label), c=containerOf(r);
+        if(!c)throw new Error("Spotify returned an incomplete "+label+" response.");
+        const page=c.items, total=totalOf(c);
+        if(total!==null){
+          if(expected!==null && expected!==total)throw new Error("The "+label+" changed during the scan. Please try again.");
+          expected=total;
+        }
+        if(page.length){
+          const key=pageKey(page);
+          if(seen.has(key))throw new Error("Spotify repeated a "+label+" page. Strict discovery is paused.");
+          seen.add(key);
+        }
+        rows+=page.length;
+        if(rows>MAX_ROWS)throw new Error("The library is too large for the safe scan limit. Strict discovery is paused.");
+        for(const row of page)visit(row);
+        offset+=page.length;
+        if(expected!==null && offset>expected)throw new Error("Spotify returned conflicting "+label+" totals.");
+        if(expected!==null && offset===expected){
+          if(c.next || c.hasMore===true)throw new Error("Spotify marked the "+label+" as incomplete.");
+          return r;
+        }
+        if("next" in c && c.next===null && expected===null && c.hasMore!==true)return r;
+        if(c.hasMore===false && expected===null && !c.next)return r;
+        // RootlistAPI.getContents returns an unfiltered, full nested tree on the
+        // installed client. A paginated root response is handled by the path above.
+        if(wholeRoot && expected===null && !c.next && c.hasMore!==true && c.hasNext!==true)return r;
+        if(!page.length){
+          if(expected!==null || c.next || c.hasMore===true)throw new Error("Spotify returned an incomplete "+label+" page.");
+          return r;
+        }
+        check();
+      }
+    }
+    const P=S.Platform || {};
+    const rest=typeof S.CosmosAsync?.get==="function" ? url=>S.CosmosAsync.get(ORIGIN+url) : null;
+    const indexRow=row=>{
+      if(!markKnown(row,uriSet,keySet,true))throw new Error("A library item has no verifiable track identity. Strict discovery is paused.");
+    };
+    const collectRoot=row=>{
+      folderRows++;
+      if(folderRows>MAX_ROWS)throw new Error("The library is too large for the safe scan limit.");
+      if(!row || typeof row!=="object")throw new Error("Spotify returned an incomplete playlist tree.");
+      const p=row.playlist || row.data || row;
+      const isFolder=row.type==="folder" || p.type==="folder" || /^spotify:folder:/.test(p.uri || "") || Array.isArray(p.items);
+      if(isFolder){
+        const children=p.items;
+        if(!Array.isArray(children) || p.next || p.hasMore===true || p.hasNext===true ||
+          (totalOf(p)!==null && totalOf(p)>children.length))
+          throw new Error("A playlist folder is incomplete. Strict discovery is paused.");
+        for(const x of children)collectRoot(x);
+        return;
+      }
+      const uri=playlistURI(p.uri || row.uri);
+      if(uri){
+        playlists.add(uri);
+        if(playlists.size>MAX_PLAYLISTS)throw new Error("There are too many playlists for the safe scan limit.");
+      }else if(!/^spotify:(?:collection|album|show|artist|episode):/.test(p.uri || "")){
+        throw new Error("A playlist could not be resolved. Strict discovery is paused.");
+      }
+    };
+    if(typeof P.RootlistAPI?.getContents!=="function")
+      throw new Error("Spotify does not expose the complete local playlist tree. Strict discovery is paused.");
+    // Use the tree operation first because the Web API can omit Spotify-owned or
+    // unavailable playlists that the desktop client still lists.
+    const root=await pages((offset,limit)=>P.RootlistAPI.getContents({offset,limit}),"playlist tree",collectRoot,{wholeRoot:true});
+    if(Number.isInteger(root?.totalItemCount) && root.totalItemCount>folderRows)
+      throw new Error("Spotify returned an incomplete playlist tree. Strict discovery is paused.");
+    if(typeof P.LibraryAPI?.getTracks==="function")
+      await pages((offset,limit)=>P.LibraryAPI.getTracks({offset,limit}),"Liked Songs",indexRow);
+    else if(rest)
+      await pages((offset,limit)=>rest("/me/tracks?offset="+offset+"&limit="+limit),"Liked Songs",indexRow,{limit:REST_PAGE});
+    else throw new Error("Spotify does not expose Liked Songs. Strict discovery is paused.");
+    const lists=[...playlists];let i=0;
+    const worker=async()=>{
+      while(i<lists.length && !failure){
+        const uri=lists[i++];
+        try{
+          if(typeof P.PlaylistAPI?.getContents==="function")
+            await pages((offset,limit)=>P.PlaylistAPI.getContents(uri,{offset,limit}),"playlist",indexRow);
+          else if(rest)
+            await pages((offset,limit)=>rest("/playlists/"+uri.split(":")[2]+"/items?offset="+offset+"&limit="+limit),"playlist",indexRow,{limit:REST_PAGE});
+          else throw new Error("Spotify does not expose playlist contents. Strict discovery is paused.");
+        }catch(e){failure=String(e?.message || "A playlist could not be read completely.");}
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(3,lists.length)},()=>worker()));
+    check();
+    return {uris:uriSet,keys:keySet,until:Date.now()+STRICT_MS};
+  }
+  async function ensureStrict(S,gen) {
+    if(strictCache && Date.now()<strictCache.until){strictStatus=null;return strictCache;}
+    if(strictJob)return strictJob;
+    if(Date.now()<strictRetry && strictStatus)return null;
+    const rev=strictRevision;
+    strictStatus="Checking all saved songs and playlists…";
+    const task=strictIndex(S,gen,rev).then(result=>{
+      if(gen!==generation || rev!==strictRevision || scopeOf(S)!==scope)return null;
+      strictCache=result;strictStatus=null;return result;
+    }).catch(e=>{
+      if(gen===generation && rev===strictRevision){
+        strictCache=null;strictStatus=String(e?.message || "The library could not be verified. Strict discovery is paused.");
+        strictRetry=Date.now()+15000;
+      }
+      return null;
+    }).finally(()=>{if(strictJob===task)strictJob=null;});
+    strictJob=task;return task;
+  }
   async function collect(profile={}, settings={}) {
     const S=globalThis.Spicetify;
     if (!S) return [];
@@ -125,10 +308,19 @@ MW.sources = (() => {
     if(Date.now()>=nextRotation){seedRound++;nextRotation=Date.now()+75000;}
     const round=Math.max(0,seedRound-1);
     const explore=Math.max(0, Math.min(1,Number(settings.discovery ?? .35)||0));
+    const strictMode=explore>=.999;
+    if(!strictMode && (strictCache || strictJob || strictStatus))invalidateStrict();
+    const strictRev=strictRevision;
+    const membership=strictMode ? await ensureStrict(S,gen) : null;
+    if(strictMode && !membership)return [];
+    const excluded=new Set(membership?.uris ?? []), excludedKeys=new Set(membership?.keys ?? []);
+    if(strictMode){for(const u of Object.keys(profile?.tracks || {}))if(TRACK.test(u))excluded.add(u);for(const u of arr(profile?.recent))if(TRACK.test(u))excluded.add(u);}
     const map=new Map(), guests=new Map(), known=new Set(), genres=[];
     const add=(raw,source)=>{
+      if(strictMode && (knownTags.has(source)||source==="queue"||source==="context"))markKnown(raw,excluded,excludedKeys);
       const t=normalize(raw,source);
       if (!t) return;
+      if(strictMode && t.liked)markKnown(raw,excluded,excludedKeys);
       if (knownTags.has(source)) {
         if(t.artist) known.add(t.artist.toLowerCase());
         const a=unpack(raw);
@@ -160,7 +352,7 @@ MW.sources = (() => {
         return cached("playlist:"+uri,10*MINUTE,()=>S.Platform.PlaylistAPI.getContents(uri,{offset:0,limit}));
       return get("/playlists/"+uri.split(":")[2]+"/items?limit="+limit);
     };
-    const mixedLists= explore<=0 ? Promise.resolve([]) :
+    const mixedLists= explore<=0 || strictMode ? Promise.resolve([]) :
       typeof S.Platform?.RootlistAPI?.getContents==="function"
       ? cached("native-mix-directory",10*MINUTE,async()=>personalizedLists(await S.Platform.RootlistAPI.getContents()))
       : typeof S.CosmosAsync?.get==="function"
@@ -263,7 +455,7 @@ MW.sources = (() => {
     await Promise.all(tasks);
     // Храним каталог последних нескольких раундов, а не только одну выдачу.
     // Не переносим кэш между сессиями другого аккаунта.
-    if(gen!==generation || scopeOf(S)!==scope)return [];
+    if(gen!==generation || scopeOf(S)!==scope || (strictMode && strictRev!==strictRevision))return [];
     const now=Date.now();
     for(const [uri,row] of discoveries)if(now-row.time>20*MINUTE)discoveries.delete(uri);
     for(const t of map.values())if(freshTags.has(t.source) && !t.liked){
@@ -274,7 +466,12 @@ MW.sources = (() => {
     // Не даем первым страницам лайков вытеснить свежие кандидаты за лимитом массива.
     const fresh=[],regular=[];
     for(const t of map.values())(freshTags.has(t.source)?fresh:regular).push(t);
+    if(strictMode){
+      const liveNow=live(S);
+      for(const row of [liveNow.current,...liveNow.prev,...liveNow.next])markKnown(row,excluded,excludedKeys);
+      return [...fresh,...regular].filter(t=>!t.liked && !excluded.has(t.uri) && !excludedKeys.has(fingerprint(t))).slice(0,240);
+    }
     return [...fresh.slice(0,240),...regular.slice(0,200)];
   }
-  return Object.freeze({normalize,collect});
+  return Object.freeze({normalize,collect,invalidateStrict,get strictStatus(){return strictStatus;}});
 })();

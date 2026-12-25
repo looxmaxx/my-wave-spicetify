@@ -50,7 +50,7 @@ test("personalized mixes come only from client-accessible generated playlists",a
  const S={Platform:{RootlistAPI:{getContents:async()=>library()},PlaylistAPI:{getContents:async uri=>{
   reads.push(uri);return {items:[track(800+reads.length)]};}},LibraryAPI:{getTracks:async()=>({items:[track(1)]})}}};
  const n=init(S);
- const rows=await n.collect({}, {discovery:1});
+ const rows=await n.collect({}, {discovery:.8});
  assert.ok(rows.some(t=>t.source==="playlist-discovery"));
  assert.deepEqual(reads.sort(),[uri2(1),uri2(2)].sort());
  assert(!reads.includes(uri2(3)));
@@ -92,4 +92,71 @@ test("catalog top and recent tracks are used even without any liked songs",async
  assert.equal(rows.find(t=>t.uri===uri(2)).source,"history");
  assert.equal(rows.find(t=>t.uri===uri(3)).source,"discovery");
  assert.equal(rows.find(t=>t.uri===uri(4)).source,"artist");
+});
+
+test("strict discovery excludes all liked and nested playlist tracks, including alternate releases",async()=>{
+ const pu=n=>uri(n,"playlist");
+ const pg=(rows,{offset,limit})=>({items:rows.slice(offset,offset+limit),offset,totalLength:rows.length});
+ const liked=Array.from({length:208},(_,i)=>track(1000+i,"Liked "+i));
+ const known=Array.from({length:217},(_,i)=>track(2000+i,"Known "+i));known[216]={...track(2216,"Playlist unique"),isPlayable:false};
+ const roots={items:[{type:"playlist",uri:pu(1)},{type:"folder",items:[{type:"folder",items:[{type:"playlist",uri:pu(2)}]}]}],totalItemCount:4};
+ const pages=[];
+ const S={Player:{data:{item:track(4,"Current"),previousItems:[track(5,"Prev")],nextItems:[track(6,"Queue")]}},
+ Platform:{RootlistAPI:{getContents:async()=>roots},LibraryAPI:{getTracks:async opts=>pg(liked,opts)},
+ PlaylistAPI:{getContents:async(u,opts)=>{pages.push([u,opts.offset]);return pg(u===pu(1)?[track(7,"Other saved")]:known,opts);}}},
+ CosmosAsync:{get:async u=>{
+  if(u.includes("/me/top/tracks?"))return {items:[track(8,"Top")]};
+  if(u.includes("/me/player/recently-played"))return {items:[{track:track(9,"Recent API")}]};
+  if(u.includes("/search?"))return {tracks:{items:[
+    track(11,"Fresh from familiar artist"),track(1207,"Liked 207"),track(2216,"Playlist unique"),
+    track(3000,"  PLAYLIST   UNIQUE "),track(4,"Current"),track(5,"Prev"),
+    track(6,"Queue"),track(8,"Top"),track(9,"Recent API"),track(10,"Profile known"),
+    track(222,"Ignored extra mock result")
+  ]}};
+  return {items:[]};
+ }}};
+ const mod=init(S);const r=await mod.collect({tracks:{[uri(10)]:{plays:1}}},{discovery:1});
+ assert.equal(mod.strictStatus,null);assert.deepEqual(Array.from(r,t=>t.uri),[uri(11)]);
+ assert.ok(pages.some(([u,o])=>u===pu(2)&&o===200));
+});
+test("strict mode fails closed when a playlist page is unreachable or repeats",async()=>{
+ const pu=uri(1,"playlist"),rows=Array.from({length:200},(_,i)=>track(i+1));
+ for(const broken of ["unreachable","repeated","empty","unknown"]){
+  const mod=init({Platform:{
+   RootlistAPI:{getContents:async()=>({items:[{type:"playlist",uri:pu}]})},
+   LibraryAPI:{getTracks:async()=>({items:[],totalLength:0})},
+   PlaylistAPI:{getContents:async(_,{offset})=>{
+    if(broken==="unreachable")throw {status:403};
+    if(broken==="repeated")return {items:rows,totalLength:201};
+    if(broken==="empty")return {items:offset?[]:rows,totalLength:201};
+    return {items:[{}],totalLength:1};
+   }}},CosmosAsync:{get:async()=>({items:[]})}});
+  const r=await mod.collect({}, {discovery:1});assert.equal(r.length,0,broken);assert.ok(mod.strictStatus,broken);
+ }
+});
+test("strict cache expires and invalidates on account change or explicit request",async()=>{
+ let now=5000000, namespace="A", scans=0, liked=[];
+ class FakeDate extends Date {static now(){return now;}}
+ const S={Platform:{
+  LocalStorageAPI:{get namespace(){return namespace}},
+  RootlistAPI:{getContents:async()=>{scans++;return {items:[]};}},
+  LibraryAPI:{getTracks:async()=>({items:liked,totalLength:liked.length})}
+ },Player:{data:{item:track(1,"Seed")}},CosmosAsync:{get:async url=>url.includes("/search?")?{tracks:{items:[track(2,"Fresh")]}}:{items:[]}}};
+ const mod=vm.runInNewContext("const MW={};\n"+file+"\nMW.sources;",{Spicetify:S,setTimeout,clearTimeout,Promise,Date:FakeDate});
+ assert.equal((await mod.collect({}, {discovery:1})).length,1);assert.equal(scans,1);
+ await mod.collect({}, {discovery:1});assert.equal(scans,1);
+ liked=[track(2,"Fresh")];mod.invalidateStrict();assert.equal((await mod.collect({}, {discovery:1})).length,0);assert.equal(scans,2);
+ liked=[];now+=46000;assert.equal((await mod.collect({}, {discovery:1})).length,1);assert.equal(scans,3);
+ namespace="B";liked=[track(2,"Fresh")];assert.equal((await mod.collect({}, {discovery:1})).length,0);assert.equal(scans,4);
+});
+test("strict mode paginates an explicitly paginated rootlist tree",async()=>{
+ const root=Array.from({length:201},(_,i)=>({type:"playlist",uri:uri(i+7000,"playlist")}));
+ // Use a small mocked page limit even though the caller requests 200: the total
+ // and advancing offsets must still fully enumerate the root.
+ const everyPage=[];
+ const rootRows=root.slice(0,5);
+ const mod=init({Platform:{RootlistAPI:{getContents:async({offset})=>{
+   everyPage.push(offset);return {items:rootRows.slice(offset,offset+2),total:rootRows.length};
+ }},LibraryAPI:{getTracks:async()=>({items:[],totalLength:0})},PlaylistAPI:{getContents:async()=>({items:[],totalLength:0})}}});
+ await mod.collect({}, {discovery:1});assert.equal(mod.strictStatus,null);assert.deepEqual(everyPage,[0,2,4]);
 });

@@ -53,7 +53,7 @@ MW.ui = (() => {
     .notice{font-size:11px;margin-top:8px;color:#ffe4ae;background:#312a22;border:1px solid #604d32;border-radius:7px;padding:7px 9px}
     .pct{font-size:12px;font-weight:750;font-variant-numeric:tabular-nums;color:#adf2cf;background:#263c34;border-radius:7px;padding:3px 7px}
     input[type=range]{display:block;width:100%;margin:12px 0 4px;accent-color:var(--ice);cursor:pointer}.labels{font-size:11px;gap:6px}
-    .preview-note{font-size:11px;margin-top:5px;line-height:1.35}
+    .preview-note{font-size:11px;margin-top:5px;line-height:1.35}.strict-note{font-size:11px;color:#c5e4d7;background:#25382f;border:1px solid #3c5a4c;border-radius:8px;padding:8px;margin-top:9px;line-height:1.4}
     .list{padding:0;margin:8px 0 0;list-style:none;display:grid;gap:2px}
     .item{display:grid;grid-template-columns:42px minmax(0,1fr) auto;gap:9px;align-items:start;padding:7px 0;border-bottom:1px solid #303746}.item:last-child{border:0;padding-bottom:2px}
     .num{font:11px/1.7 ui-monospace,monospace;color:#acb5c9;font-variant-numeric:tabular-nums}.name{font-size:13px;font-weight:650;line-height:1.3}
@@ -144,12 +144,19 @@ MW.ui = (() => {
     const tuning=el("section","card"),tt=el("div","split"),lab=el("label",null,"Discovery level"),pct=el("span","pct");
     const slider=el("input");slider.id="mw-discovery";slider.type="range";slider.min="0";slider.max="100";slider.step="5";lab.htmlFor=slider.id;tt.append(lab,pct);
     let dragging=false;
-    const paint=()=>{const value=slider.value+"%";set(pct,value);slider.setAttribute("aria-valuetext",value+" discovery");};
+    const strictNote=el("p","strict-note","Strict discovery excludes saved or known library tracks from new recommendations. If the full library cannot be verified, no new tracks are added. Tracks already in your Spotify queue stay, including tracks added before this change.");
+    strictNote.setAttribute("role","status");strictNote.hidden=true;
+    const paint=()=>{
+      const strict=Number(slider.value)===100,value=slider.value+"%";
+      set(pct,strict?"100% · Strict discovery":value);
+      slider.setAttribute("aria-valuetext",strict?"100% strict discovery":value+" discovery");
+      strictNote.hidden=!strict;
+    };
     slider.addEventListener("input",()=>{dragging=true;paint();});
     slider.addEventListener("change",()=>{dragging=false;const val=Number(slider.value)/100;state.discovery=cap(val);paint();invoke("setDiscovery",state.discovery);});
     slider.addEventListener("blur",()=>{dragging=false;});
-    const labels=el("div","labels");labels.append(el("span",null,"More familiar"),el("span",null,"More discoveries"));
-    tuning.append(tt,slider,labels);column.append(tuning);
+    const labels=el("div","labels");labels.append(el("span",null,"More familiar"),el("span",null,"100%: Strict discovery"));
+    tuning.append(tt,slider,labels,strictNote);column.append(tuning);
     const nextBlock=el("section","card"),nextHeader=el("h3",null,"Recommended next"),list=el("ul","list"),empty=el("p","empty","No picks yet. Select Refresh picks.");
     nextBlock.append(nextHeader,el("p","preview-note","Recommendation preview, not the playback order. Existing tracks in your Spotify queue may play first."),list,empty);grid.append(nextBlock);
     const prefs=el("details","pref"),count=el("span","tiny"),sum=el("summary",null,"How recommendations work"),actionsReset=el("div","controls"),confirmRow=el("div","tools");
@@ -158,7 +165,7 @@ MW.ui = (() => {
     const yes=btn("Yes, reset","small tint",()=>{confirmRow.hidden=true;reset.hidden=false;invoke("reset");reset.focus();});
     confirmRow.append(el("span",null,"Clear all Wave ratings and history?"),cancel,yes);confirmRow.hidden=true;
     actionsReset.append(reset,count);
-    prefs.append(sum,el("p",null,"Your likes, completed listens and skips shape your picks. A higher discovery level favors less familiar artists without guaranteeing a fixed percentage of new tracks."),el("p",null,"Wave feedback is stored locally on this computer. It does not add or remove tracks from your Spotify library."),actionsReset,confirmRow);body.append(prefs);
+    prefs.append(sum,el("p",null,"Your likes, completed listens and skips shape your picks. Below 100%, discovery changes the balance of familiar tracks and new artists. At 100%, strict discovery excludes saved or known library tracks from new recommendations."),el("p",null,"Wave feedback is stored locally on this computer. It does not add or remove tracks from your Spotify library."),actionsReset,confirmRow);body.append(prefs);
     view={desk,tag,play,next,refresh,status,title,artist,album,nowArt,reason,up,down,ban,pct,slider,paint,isDragging:()=>dragging,list,empty,count,hint,repeatWarning};lastQueue="";render();
   }
   function syncLaunchers(){
@@ -223,3 +230,4 @@ MW.ui = (() => {
   }
   return {mount,show,update,destroy};
 })();
+
